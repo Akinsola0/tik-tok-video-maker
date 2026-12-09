@@ -15,7 +15,12 @@ A desktop app that turns your YouTube videos into 4K vertical clips with auto-ca
    - **Clean:** a full line on a soft dark box
 
    Then fix any misheard word in the caption editor, and pick the position (lower third, center or top) and language (auto-detected by default). Captions are burned into the video, kept clear of the TikTok and Reels buttons, and also saved as an `.srt` file.
-4. **Format:** TikTok, Instagram Reels or both; 4K (2160×3840) or 1080p; and blurred-background fit, crop to fill, or black bars. A live phone preview shows the framing and captions before you render.
+4. **Format:** TikTok, Instagram Reels or both; 4K (2160×3840) or 1080p; and how to fit a wide video into 9:16:
+   - **✨ Smart follow** (default): the crop follows the main character automatically, using faces, movement and what stands out visually. It pans smoothly like a camera operator and cuts cleanly at scene changes. The **Zoom** slider trades "fill the screen" for "show more of the scene", with a blurred background filling the spare space.
+   - **Split screen:** the whole shot on top, with a close-up that follows the character below.
+   - **Fit + blurred background**, **Crop to fill** (fixed position) or **Fit + black bars**.
+
+   A live phone preview shows the framing, including the tracked crop, and the captions before you render.
 5. **Done:** the desktop app saves clips to `Videos/GucciClips` (on a Mac, `Movies/GucciClips`) and has a **Show in folder** button.
 
 ## Install the desktop app
@@ -94,4 +99,4 @@ Layout: `app/specs.py` (platform rules), `app/captions.py` (Whisper transcriptio
 
 ## Credits & licences
 
-Caption fonts are bundled under the SIL Open Font License (`app/assets/fonts/LICENSE-OFL.txt`): Montserrat (© The Montserrat Project Authors), Anton (© The Anton Project Authors) and Poppins (© The Poppins Project Authors). Speech recognition uses OpenAI Whisper models via faster-whisper (MIT), and video processing uses FFmpeg. Brand guidelines are in [BRAND.md](BRAND.md).
+Caption fonts are bundled under the SIL Open Font License (`app/assets/fonts/LICENSE-OFL.txt`): Montserrat (© The Montserrat Project Authors), Anton (© The Anton Project Authors) and Poppins (© The Poppins Project Authors). Speech recognition uses OpenAI Whisper models via faster-whisper (MIT). Face detection for Smart follow uses the YuNet model (MIT, © Shiqi Yu; `app/assets/models/LICENSE-YuNet.txt`) via OpenCV. Video processing uses FFmpeg. Brand guidelines are in [BRAND.md](BRAND.md).

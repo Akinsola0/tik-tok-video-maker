@@ -252,33 +252,98 @@ def _check_range(job: "Job", info: MediaInfo, start: float, end: float | None) -
 
 # ----------------------------------------------------------------- rendering
 
+def _even(x: float) -> int:
+    return max(2, int(round(x / 2)) * 2)
+
+
+def layout(w: int, h: int, W: int, H: int, zoom: float) -> tuple[int, int, int, int]:
+    """Scale the source between 'fit' (zoom 0, whole frame visible) and
+    'fill' (zoom 1, frame filled), then return (scaled_w, scaled_h,
+    visible_w, visible_h). Geometric interpolation keeps the slider even."""
+    zoom = min(max(zoom, 0.0), 1.0)
+    fit, fill = min(W / w, H / h), max(W / w, H / h)
+    s = fit * (fill / fit) ** zoom
+    vw, vh = _even(w * s), _even(h * s)
+    return vw, vh, min(vw, W), min(vh, H)
+
+
+def _blur_bg(label_in: str, W: int, H: int, label_out: str) -> str:
+    """Blurred, slightly darkened fill. Blurred at 1/8 size for speed."""
+    bw, bh = _even(W / 8), _even(H / 8)
+    return (f"[{label_in}]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},"
+            f"boxblur=12:2,eq=brightness=-0.08:saturation=1.15,scale={W}:{H}:flags=bicubic[{label_out}]")
+
+
 def build_filter(quality: Quality, framing: str, crop_position: float, fps: float,
-                 subtitles: str | None = None) -> str:
-    """Return an ffmpeg -filter_complex graph producing [v] at the target size."""
+                 subtitles: str | None = None, src: tuple[int, int] = (1920, 1080),
+                 zoom: float | None = None, follow: bool = False) -> str:
+    """Return an ffmpeg -filter_complex graph producing [v] at the target size.
+
+    framing: blur | bars | crop | smart | split
+    follow:  move the crop window from a sendcmd script (track.cmd)
+    """
     W, H = quality.width, quality.height
+    w, h = src
     pos = min(max(crop_position, 0.0), 1.0)
     burn = f"{subtitles}," if subtitles else ""
     tail = f"{burn}setsar=1,fps={fps:g},format=yuv420p[v]"
+    cmd = "sendcmd=f=track.cmd," if follow else ""
 
+    if framing == "split":
+        # Top: the whole shot. Bottom: a close-up that follows the subject.
+        Ht = _even(H / 2)
+        Hb = H - Ht
+        tw, th = _even(W), _even(h * W / w)
+        if th > Ht:  # tall sources: fit the top panel by height instead
+            tw, th = _even(w * Ht / h), Ht
+        z = 1.35  # close-up zoom beyond "fill" for the bottom panel
+        bs = max(W / w, Hb / h) * z
+        bw, bh = _even(w * bs), _even(h * bs)
+        x0 = int((bw - W) * pos) // 2 * 2
+        y0 = _even((bh - Hb) * 0.35) if bh > Hb else 0  # favour the upper part (faces)
+        return (
+            f"[0:v]split=3[a][b][c];"
+            + _blur_bg("a", W, Ht, "abg") + ";"
+            f"[b]scale={tw}:{th}:flags=lanczos[top];"
+            f"[abg][top]overlay=(W-w)/2:(H-h)/2[toppanel];"
+            f"[c]{cmd}scale={bw}:{bh}:flags=lanczos,crop@follow={W}:{Hb}:{x0}:{y0}[bottom];"
+            f"[toppanel][bottom]vstack,{tail}"
+        )
+
+    if zoom is None:
+        zoom = {"crop": 1.0, "smart": 1.0}.get(framing, 0.0)
     if framing == "crop":
-        return (
-            f"[0:v]scale={W}:{H}:force_original_aspect_ratio=increase:flags=lanczos,"
-            f"crop={W}:{H}:(iw-{W})*{pos:.4f}:(ih-{H})/2,{tail}"
-        )
+        zoom = 1.0
+    vw, vh, cw, ch = layout(w, h, W, H, zoom)
+    x0 = int((vw - cw) * pos) // 2 * 2
+    y0 = (vh - ch) // 2 // 2 * 2
+    fg = f"scale={vw}:{vh}:flags=lanczos,crop@follow={cw}:{ch}:{x0}:{y0}"
+
+    if cw >= W and ch >= H:  # frame completely filled: no background needed
+        return f"[0:v]{cmd}{fg},{tail}"
     if framing == "bars":
-        return (
-            f"[0:v]scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos,"
-            f"pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,{tail}"
-        )
-    # blur: blurred, zoomed copy behind a fitted copy. Blur at 1/8 size for speed.
-    bw, bh = W // 8, H // 8
+        return f"[0:v]{cmd}{fg},pad={W}:{H}:(ow-iw)/2:(oh-ih)/2:color=black,{tail}"
     return (
         f"[0:v]split=2[bg][fg];"
-        f"[bg]scale={bw}:{bh}:force_original_aspect_ratio=increase,crop={bw}:{bh},"
-        f"boxblur=12:2,eq=brightness=-0.08:saturation=1.15,scale={W}:{H}:flags=bicubic[bgb];"
-        f"[fg]scale={W}:{H}:force_original_aspect_ratio=decrease:flags=lanczos[fgs];"
+        + _blur_bg("bg", W, H, "bgb") + ";"
+        f"[fg]{cmd}{fg}[fgs];"
         f"[bgb][fgs]overlay=(W-w)/2:(H-h)/2,{tail}"
     )
+
+
+def follow_script(framing: str, track: dict, duration: float, fps: float, quality: Quality,
+                  src: tuple[int, int], zoom: float | None) -> str:
+    """sendcmd text that pans the crop to follow the subject."""
+    from .framing import sendcmd_script
+
+    W, H = quality.width, quality.height
+    w, h = src
+    if framing == "split":
+        Hb = H - _even(H / 2)
+        bs = max(W / w, Hb / h) * 1.35
+        return sendcmd_script(track, duration, fps, _even(w * bs), W)
+    vw, vh, cw, ch = layout(w, h, W, H, 1.0 if zoom is None else zoom)
+    return sendcmd_script(track, duration, fps, vw, cw)
 
 
 def pick_fps(source_fps: float) -> float:
@@ -299,10 +364,18 @@ def pick_fps(source_fps: float) -> float:
 def render(source: Path, dest: Path, start: float, duration: float, quality: Quality,
            framing: str, crop_position: float, info: MediaInfo, preset: str = "medium",
            on_progress=None, cancel_event: threading.Event | None = None,
-           ass_text: str | None = None) -> None:
+           ass_text: str | None = None, zoom: float | None = None,
+           track: dict | None = None) -> None:
     fps = pick_fps(info.fps)
     gop = int(round(fps * 2))
+    src = info.display_size
     with tempfile.TemporaryDirectory(prefix="gucciclips-") as tmp:
+        follow = False
+        if track and framing in ("smart", "split"):
+            script = follow_script(framing, track, duration, fps, quality, src, zoom)
+            if script.strip():
+                (Path(tmp) / "track.cmd").write_text(script, encoding="utf-8")
+                follow = True
         subtitles = None
         if ass_text:
             # Run ffmpeg inside tmp and use relative names: avoids filter-graph
@@ -313,7 +386,8 @@ def render(source: Path, dest: Path, start: float, duration: float, quality: Qua
         cmd = [
             "ffmpeg", "-hide_banner", "-nostdin", "-y",
             "-ss", f"{start:.3f}", "-i", str(source), "-t", f"{duration:.3f}",
-            "-filter_complex", build_filter(quality, framing, crop_position, fps, subtitles),
+            "-filter_complex", build_filter(quality, framing, crop_position, fps, subtitles,
+                                            src, zoom, follow),
             "-map", "[v]", "-map", "0:a:0?",
             "-c:v", "libx264", "-preset", preset, "-profile:v", "high",
             "-crf", str(quality.crf), "-maxrate", quality.maxrate, "-bufsize", quality.bufsize,
@@ -459,11 +533,46 @@ def _run_caption_job(job: Job, a: dict) -> None:
     _run_safely(job, work)
 
 
+# --- smart framing analysis (for the live preview) --------------------------
+
+def create_framing_job(*, source_id=None, url=None, start=None, end=None) -> Job:
+    _validate_source_args(source_id, url)
+    start_s = parse_timecode(start) or 0.0
+    end_s = parse_timecode(end)
+    if end_s is not None and end_s <= start_s:
+        raise UserError("End time must be after start time.")
+    job = Job(id=uuid.uuid4().hex[:12], kind="framing")
+    return _start(job, _run_framing_job, dict(source_id=source_id, url=url, start=start_s, end=end_s))
+
+
+def _run_framing_job(job: Job, a: dict) -> None:
+    from . import framing as fr
+
+    def work():
+        path, info = _resolve(job, a["source_id"], a["url"], 0.5)
+        job.source = info.public()
+        start, end = _check_range(job, info, a["start"], a["end"])
+        base = job.progress
+        job.status = "analyzing"
+
+        def status(frac, msg):
+            job.progress = base + (0.99 - base) * frac
+            job.message = msg
+        w, h = info.display_size
+        track = fr.analyze(path, start, end - start, w, h, status, job.cancel)
+        job.result = {**track, "clip_start": start, "clip_end": end, "width": w, "height": h}
+        scenes = len(track["cuts"]) + 1
+        job.progress, job.status = 1.0, "done"
+        job.message = (f"Following the main subject across {scenes} scene{'s' if scenes > 1 else ''}"
+                       + (f" ({track['faces_found']} face detections)." if track["faces_found"] else "."))
+    _run_safely(job, work)
+
+
 # --- render -----------------------------------------------------------------
 
 def create_job(*, source_id=None, url=None, start=None, end=None, platforms=(),
                quality_key="4k", framing="blur", crop_position=0.5, preset="medium",
-               name="clip", captions: dict | None = None) -> Job:
+               name="clip", captions: dict | None = None, zoom: float | None = None) -> Job:
     _validate_source_args(source_id, url)
     start_s = parse_timecode(start) or 0.0
     end_s = parse_timecode(end)
@@ -491,7 +600,8 @@ def create_job(*, source_id=None, url=None, start=None, end=None, platforms=(),
     return _start(job, _run_job, dict(source_id=source_id, url=url, start=start_s, end=end_s,
                                       platforms=platforms, quality=QUALITIES[quality_key],
                                       framing=framing, crop_position=crop_position, preset=preset,
-                                      name=name, captions=captions))
+                                      name=name, captions=captions,
+                                      zoom=None if zoom is None else min(max(float(zoom), 0.0), 1.0)))
 
 
 def _unique(path: Path) -> Path:
@@ -526,8 +636,11 @@ def _run_job(job: Job, a: dict) -> None:
                        if key == "tiktok" else "aren't recommended to non-followers.")
                 )
 
-        sx, sy = q.width / w, q.height / h
-        factor = max(sx, sy) if a["framing"] == "crop" else min(sx, sy)
+        if a["framing"] == "split":
+            factor = max(q.width / w, (q.height / 2) / h) * 1.35
+        else:
+            z = a["zoom"] if a["zoom"] is not None else {"crop": 1.0, "smart": 1.0}.get(a["framing"], 0.0)
+            factor = layout(w, h, q.width, q.height, 1.0 if a["framing"] == "crop" else z)[0] / w
         if factor > 1.05:
             job.warnings.append(
                 f"Source is {w}x{h}, so it's upscaled ~{factor:.1f}x to fill {q.width}x{q.height}. "
@@ -550,6 +663,17 @@ def _run_job(job: Job, a: dict) -> None:
                     job.warnings.append("This ffmpeg can't draw captions (no libass). "
                                         "Saved them as an .srt file to upload alongside the video instead.")
 
+        track = None
+        if a["framing"] in ("smart", "split"):
+            from . import framing as fr
+            job.status = "analyzing"
+            base = job.progress
+
+            def f_status(frac, msg):
+                job.progress = base + 0.15 * frac
+                job.message = msg
+            track = fr.analyze(source, start, duration, w, h, f_status, job.cancel)
+
         job.status = "rendering"
         job.message = "Queued for encoder (one render at a time)…"
         out_dir = paths.export_dir() if SETTINGS["export_to_videos"] else OUTPUTS / job.id
@@ -567,7 +691,7 @@ def _run_job(job: Job, a: dict) -> None:
         with _render_lock:
             job.message = "Rendering…"
             render(source, master, start, duration, q, a["framing"], a["crop_position"],
-                   info, a["preset"], r_progress, job.cancel, ass_text)
+                   info, a["preset"], r_progress, job.cancel, ass_text, a["zoom"], track)
 
         size = master.stat().st_size
         for i, key in enumerate(a["platforms"]):

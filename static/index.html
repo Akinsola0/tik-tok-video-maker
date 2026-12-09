@@ -178,10 +178,18 @@
             <div class="field">
               <label>Framing</label>
               <div class="stack">
-                <label class="choice"><input type="radio" name="framing" value="blur" checked><span><b>Fit + blurred background</b><small>Shows the whole frame</small></span></label>
-                <label class="choice"><input type="radio" name="framing" value="crop"><span><b>Crop to fill</b><small>Full-screen, choose what to keep</small></span></label>
+                <label class="choice"><input type="radio" name="framing" value="smart" checked><span><b>✨ Smart follow</b><small>The crop follows the main character</small></span></label>
+                <label class="choice"><input type="radio" name="framing" value="split"><span><b>Split screen</b><small>Whole shot on top, close-up below</small></span></label>
+                <label class="choice"><input type="radio" name="framing" value="blur"><span><b>Fit + blurred background</b><small>Shows the whole frame</small></span></label>
+                <label class="choice"><input type="radio" name="framing" value="crop"><span><b>Crop to fill</b><small>Full-screen, fixed position</small></span></label>
                 <label class="choice"><input type="radio" name="framing" value="bars"><span><b>Fit + black bars</b><small>Classic letterbox</small></span></label>
               </div>
+              <div class="field zoom-wrap" id="zoom-wrap">
+                <label for="zoom">Zoom <span id="zoom-label">Fill screen</span></label>
+                <input type="range" id="zoom" min="0" max="1" step="0.01" value="1">
+                <div class="range-ends"><span>Show more of the scene</span><span>Fill screen</span></div>
+              </div>
+              <p class="hint track-status" id="track-status"></p>
               <div class="field crop-pos hidden" id="crop-pos-wrap">
                 <label for="crop-pos">Crop position <span id="crop-pos-label">Center</span></label>
                 <input type="range" id="crop-pos" min="0" max="1" step="0.01" value="0.5">

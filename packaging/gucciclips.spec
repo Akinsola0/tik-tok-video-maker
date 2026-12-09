@@ -21,7 +21,7 @@ hiddenimports = (
 )
 
 # Packages with data files / native libraries PyInstaller won't find alone.
-for pkg in ("faster_whisper", "ctranslate2", "onnxruntime", "tokenizers", "yt_dlp_ejs", "webview", "av"):
+for pkg in ("faster_whisper", "ctranslate2", "onnxruntime", "tokenizers", "yt_dlp_ejs", "webview", "av", "cv2"):
     try:
         d, b, h = collect_all(pkg)
         datas += d
