@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64" role="img" aria-label="GucciClips">
+  <defs>
+    <linearGradient id="gc-g" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#FF3E9A"/>
+      <stop offset="1" stop-color="#FF8FC7"/>
+    </linearGradient>
+  </defs>
+  <rect width="64" height="64" rx="18" fill="#14060E"/>
+  <!-- the long-form source: a soft landscape frame -->
+  <rect x="7" y="21" width="32" height="19" rx="5" fill="none" stroke="#FFC2DE" stroke-opacity=".55" stroke-width="3"/>
+  <!-- the vertical clip: hot-pink 9:16 card, tilted for energy -->
+  <g transform="rotate(8 43 32)">
+    <rect x="31" y="11" width="23" height="41" rx="7" fill="url(#gc-g)"/>
+    <path d="M39 25 L48.5 31.5 L39 38 Z" fill="#fff"/>
+  </g>
+  <!-- sparkle -->
+  <path d="M14 9 l1.6 3.6 3.6 1.6 -3.6 1.6 L14 19.4 12.4 15.8 8.8 14.2 12.4 12.6 Z" fill="#FFC2DE"/>
+</svg>

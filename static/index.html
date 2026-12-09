@@ -1,0 +1,270 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GucciClips · YouTube to TikTok & Reels in 4K</title>
+  <meta name="theme-color" content="#14060E">
+  <link rel="icon" href="favicon.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="styles.css">
+</head>
+<body>
+  <header class="topbar">
+    <a class="brand" href="/">
+      <img src="logo.svg" alt="" width="38" height="38">
+      <span class="wordmark">Gucci<span>Clips</span></span>
+    </a>
+    <span class="tagline">Your best moments, made vertical.</span>
+    <span class="save-status" id="save-status" aria-live="polite"></span>
+    <button class="btn ghost small" id="projects-btn">📁 My projects</button>
+    <button class="btn ghost small desktop-only hidden" id="open-folder">Open clips folder</button>
+  </header>
+
+  <div class="update-banner hidden" id="update-banner" role="status">
+    <span id="update-text"></span>
+    <button class="btn primary small hidden" id="update-restart">Restart to update</button>
+  </div>
+
+  <dialog id="projects-dialog">
+    <div class="dlg-head">
+      <h2>My projects</h2>
+      <button class="btn ghost small" id="projects-close" aria-label="Close">✕</button>
+    </div>
+    <button class="btn primary wide" id="new-project">+ New project</button>
+    <ul id="project-list"></ul>
+    <p class="hint">Your work saves automatically on this computer as you go, and stays saved when GucciClips updates.</p>
+  </dialog>
+
+  <main class="layout">
+    <section class="hero">
+      <h1>Turn YouTube videos into <em>4K vertical clips</em> with captions, for TikTok &amp; Reels.</h1>
+      <p>Add a video, mark the moment, and get a 9:16 MP4 with auto-captions that's ready for both platforms.</p>
+    </section>
+
+    <div class="grid">
+      <!-- LEFT -->
+      <div class="col">
+        <section class="card" id="step-source">
+          <h2><span class="step">1</span> Source video</h2>
+          <div class="tabs" role="tablist">
+            <button class="tab active" data-tab="file" role="tab">From my computer</button>
+            <button class="tab" data-tab="url" role="tab">YouTube link</button>
+          </div>
+
+          <div class="tabpanel" data-panel="file">
+            <label class="dropzone" id="dropzone">
+              <input type="file" id="file-input" accept="video/*,.mkv" hidden>
+              <svg viewBox="0 0 24 24" width="32" height="32" aria-hidden="true"><path fill="currentColor" d="M12 3l5 5h-3v6h-4V8H7l5-5zm-7 14h14v2H5v-2z"/></svg>
+              <strong>Drop your video here</strong>
+              <span>or click to browse · MP4, MOV, MKV, WEBM</span>
+            </label>
+            <div class="upload-progress hidden" id="upload-progress"><div class="bar"><i></i></div><span>Uploading…</span></div>
+          </div>
+
+          <div class="tabpanel hidden" data-panel="url">
+            <form class="url-row" id="url-form">
+              <input type="url" id="url-input" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off">
+              <button class="btn secondary" type="submit">Load</button>
+            </form>
+            <p class="hint">Only use videos you own or have permission to repurpose. GucciClips downloads the best available quality, up to 4K.</p>
+          </div>
+
+          <div class="player hidden" id="player-wrap">
+            <video id="video" controls playsinline preload="metadata"></video>
+            <div id="yt-player"></div>
+          </div>
+          <div class="source-meta hidden" id="source-meta"></div>
+        </section>
+
+        <section class="card" id="step-trim">
+          <h2><span class="step">2</span> Pick your clip</h2>
+          <div class="time-grid">
+            <div class="field">
+              <label for="start">Start time</label>
+              <div class="time-input">
+                <input id="start" value="00:00:00" inputmode="decimal" placeholder="HH:MM:SS">
+                <button class="btn ghost small" data-mark="start" title="Use the player's current position">Set from player</button>
+              </div>
+            </div>
+            <div class="field">
+              <label for="end">End time</label>
+              <div class="time-input">
+                <input id="end" value="00:00:30" inputmode="decimal" placeholder="HH:MM:SS">
+                <button class="btn ghost small" data-mark="end" title="Use the player's current position">Set from player</button>
+              </div>
+            </div>
+          </div>
+          <div class="clip-summary">
+            <span>Clip length <strong id="clip-length">00:30</strong></span>
+            <button class="btn ghost small" id="preview-clip" disabled>▶ Preview clip</button>
+          </div>
+          <div class="fit-badges" id="fit-badges"></div>
+          <p class="hint">Times accept seconds (<code>95</code>), <code>MM:SS</code> or <code>HH:MM:SS.mmm</code>.</p>
+        </section>
+
+        <section class="card" id="step-captions">
+          <div class="card-head">
+            <h2><span class="step">3</span> Auto-captions</h2>
+            <label class="switch"><input type="checkbox" id="cap-on" checked><span></span><b>On</b></label>
+          </div>
+          <div id="cap-body">
+            <div class="field">
+              <label>Style</label>
+              <div class="style-row">
+                <label class="choice style-card"><input type="radio" name="cap-style" value="pop" checked><span><i class="sample pop">LET'S <u>GO</u></i><b>Pop</b><small>2–3 words, spoken word lights up</small></span></label>
+                <label class="choice style-card"><input type="radio" name="cap-style" value="bold"><span><i class="sample bold">GO</i><b>Punch</b><small>One big word at a time</small></span></label>
+                <label class="choice style-card"><input type="radio" name="cap-style" value="clean"><span><i class="sample clean">Let's go</i><b>Clean</b><small>Full line on a soft box</small></span></label>
+              </div>
+            </div>
+            <div class="cap-options">
+              <div class="field" id="hl-field">
+                <label>Highlight</label>
+                <div class="swatches" id="swatches"></div>
+              </div>
+              <div class="field">
+                <label for="cap-position">Position</label>
+                <select id="cap-position">
+                  <option value="bottom">Lower third</option>
+                  <option value="middle">Center</option>
+                  <option value="top">Top</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="cap-language">Language</label>
+                <select id="cap-language"></select>
+              </div>
+              <div class="field">
+                <label for="cap-model">Accuracy</label>
+                <select id="cap-model"></select>
+              </div>
+            </div>
+            <button class="btn secondary wide" id="cap-generate" disabled>✨ Generate captions</button>
+            <div class="progress hidden" id="cap-progress">
+              <div class="bar"><i></i></div>
+              <div class="progress-row"><span id="cap-message">Starting…</span><button class="btn ghost small" id="cap-cancel">Cancel</button></div>
+            </div>
+            <div class="notice hidden" id="cap-stale">Clip times changed since captions were made. Generate them again.</div>
+            <div class="cap-editor hidden" id="cap-editor">
+              <div class="cap-editor-head"><span id="cap-count"></span><span class="hint">Click any line to fix a word. Clear a line to remove it.</span></div>
+              <ol id="cap-list"></ol>
+            </div>
+            <p class="hint">Speech-to-text runs privately on your computer (free, no account). The first run downloads the speech model once.</p>
+          </div>
+        </section>
+      </div>
+
+      <!-- RIGHT -->
+      <div class="col sticky-col">
+        <section class="card" id="step-format">
+          <h2><span class="step">4</span> Format</h2>
+
+          <div class="field">
+            <label>Platforms</label>
+            <div class="choice-row">
+              <label class="choice"><input type="checkbox" name="platform" value="tiktok" checked><span><b>TikTok</b><small>9:16 · up to 60 min</small></span></label>
+              <label class="choice"><input type="checkbox" name="platform" value="instagram" checked><span><b>Instagram Reels</b><small>9:16 · best under 3 min</small></span></label>
+            </div>
+          </div>
+
+          <div class="field">
+            <label>Quality</label>
+            <div class="choice-row">
+              <label class="choice"><input type="radio" name="quality" value="4k" checked><span><b>4K UHD</b><small>2160 × 3840</small></span></label>
+              <label class="choice"><input type="radio" name="quality" value="1080p"><span><b>Full HD</b><small>1080 × 1920 · smaller file</small></span></label>
+            </div>
+          </div>
+
+          <div class="format-split">
+            <div class="field">
+              <label>Framing</label>
+              <div class="stack">
+                <label class="choice"><input type="radio" name="framing" value="blur" checked><span><b>Fit + blurred background</b><small>Shows the whole frame</small></span></label>
+                <label class="choice"><input type="radio" name="framing" value="crop"><span><b>Crop to fill</b><small>Full-screen, choose what to keep</small></span></label>
+                <label class="choice"><input type="radio" name="framing" value="bars"><span><b>Fit + black bars</b><small>Classic letterbox</small></span></label>
+              </div>
+              <div class="field crop-pos hidden" id="crop-pos-wrap">
+                <label for="crop-pos">Crop position <span id="crop-pos-label">Center</span></label>
+                <input type="range" id="crop-pos" min="0" max="1" step="0.01" value="0.5">
+              </div>
+            </div>
+            <div class="phone" aria-label="9:16 preview">
+              <canvas id="frame-preview" width="270" height="480"></canvas>
+              <span class="phone-label">Live 9:16 preview</span>
+            </div>
+          </div>
+
+          <div class="field">
+            <label for="preset">Render speed</label>
+            <select id="preset">
+              <option value="veryfast">Fast: quick drafts</option>
+              <option value="medium" selected>Balanced: recommended</option>
+              <option value="slow">Best: smallest file, slowest</option>
+            </select>
+          </div>
+
+          <button class="btn primary big" id="render-btn" disabled>Create vertical clip</button>
+          <p class="hint" id="render-hint">Add a source video to get started.</p>
+        </section>
+
+        <section class="card hidden" id="step-output">
+          <h2><span class="step">5</span> Your clips</h2>
+          <div class="progress" id="job-progress">
+            <div class="bar"><i></i></div>
+            <div class="progress-row"><span id="job-message">Starting…</span><button class="btn ghost small" id="cancel-btn">Cancel</button></div>
+          </div>
+          <ul class="warnings" id="job-warnings"></ul>
+          <div class="outputs" id="outputs"></div>
+          <div class="history hidden" id="history-wrap">
+            <h3>Clips made in this project</h3>
+            <ul id="clip-history"></ul>
+          </div>
+        </section>
+      </div>
+    </div>
+
+    <section class="specs">
+      <h2>Platform specs GucciClips renders to</h2>
+      <div class="spec-grid">
+        <div><h3>TikTok</h3><ul>
+          <li>9:16 vertical, 1080×1920 recommended (4K accepted)</li>
+          <li>Uploads up to 60 min; 10 min from the in-app camera</li>
+          <li>App size limits: ~72 MB Android, ~287 MB iOS, so upload big 4K files from tiktok.com</li>
+          <li>MP4 · H.264 · 24–60 fps</li></ul></div>
+        <div><h3>Instagram Reels</h3><ul>
+          <li>9:16 vertical, 1080×1920 recommended</li>
+          <li>Minimum 30 fps and 720 px</li>
+          <li>Up to 3 min to be recommended to non-followers</li>
+          <li>MP4 · H.264 + AAC · max 4 GB</li></ul></div>
+        <div><h3>GucciClips output</h3><ul>
+          <li>H.264 High, CRF 17 (4K) / 18 (HD), yuv420p, BT.709</li>
+          <li>AAC 192 kbps · 48 kHz stereo</li>
+          <li>Captions burned in, kept clear of the apps' buttons, plus an .srt file</li>
+          <li>Source frame rate kept (30–60 fps), fast-start MP4</li></ul></div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">GucciClips <span id="app-version"></span> · made for creators · runs privately on your computer
+    <span class="hidden" id="update-links"> · <a href="#" id="check-updates">Check for updates</a> <span id="update-status"></span></span>
+  </footer>
+
+  <template id="output-tpl">
+    <article class="output">
+      <video controls playsinline preload="metadata"></video>
+      <div class="output-body">
+        <h3></h3>
+        <p class="meta"></p>
+        <p class="saved hidden"></p>
+        <ul class="warnings"></ul>
+        <div class="output-actions">
+          <a class="btn primary dl" download>Download MP4</a>
+          <button class="btn primary reveal hidden">Show in folder</button>
+          <a class="btn ghost small srt hidden" download>Captions .srt</a>
+        </div>
+      </div>
+    </article>
+  </template>
+
+  <script src="app.js"></script>
+</body>
+</html>

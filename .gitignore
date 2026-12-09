@@ -1,0 +1,8 @@
+workspace/
+__pycache__/
+*.pyc
+.venv/
+.pytest_cache/
+packaging/bin/
+dist/
+build/

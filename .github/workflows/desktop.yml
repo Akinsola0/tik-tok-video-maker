@@ -1,0 +1,136 @@
+name: Build desktop app
+
+# Publishing an update (installed apps pick it up automatically):
+#   Actions tab → "Build desktop app" → Run workflow → type a new version
+#   (e.g. 1.0.1) → Run. Or push a tag like v1.0.1.
+# Pushes to the development branch build test installers without releasing.
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, e.g. 1.0.1 (leave empty for a test build)"
+        required: false
+        default: ""
+  push:
+    tags: ["v*"]
+    branches: ["claude/sleepy-gauss-cshyo4"]
+
+permissions:
+  contents: write
+
+env:
+  APP_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.version || '' }}
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: GucciClips-Windows-Setup.exe
+          - os: macos-latest          # Apple Silicon (M1–M4)
+            artifact: GucciClips-macOS-AppleSilicon.dmg
+          - os: macos-15-intel        # Intel Macs
+            artifact: GucciClips-macOS-Intel.dmg
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: pip install -r requirements-dev.txt pyinstaller static-ffmpeg
+
+      - name: Download ffmpeg, ffprobe and deno (and verify captions support)
+        run: python packaging/fetch_binaries.py
+
+      - name: Run tests against the bundled ffmpeg
+        shell: bash
+        run: |
+          export PATH="$PWD/packaging/bin:$PATH"
+          python -m pytest -q -k "not auto_captions_end_to_end"
+
+      - name: Stamp version number
+        if: env.APP_VERSION != ''
+        shell: bash
+        run: |
+          v="${APP_VERSION#v}"
+          echo "__version__ = \"$v\"" > app/version.py
+          cat app/version.py
+
+      - name: Build app with PyInstaller
+        run: pyinstaller packaging/gucciclips.spec --noconfirm
+
+      - name: Make Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          $version = (python -c "from app.version import __version__; print(__version__)")
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" packaging\windows-installer.iss
+          Move-Item dist\GucciClips-Setup.exe dist\${{ matrix.artifact }}
+
+      - name: Smoke test - install silently and start the app (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Start-Process "dist\${{ matrix.artifact }}" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
+          $exe = "$env:LOCALAPPDATA\Programs\GucciClips\GucciClips.exe"
+          if (!(Test-Path $exe)) { throw "installer did not install $exe" }
+          $env:GUCCICLIPS_NO_BROWSER = "1"
+          $p = Start-Process $exe -PassThru
+          python packaging/check_app.py
+          $code = $LASTEXITCODE
+          Stop-Process $p -Force
+          if ($code -ne 0) { exit $code }
+
+      - name: Smoke test - start the app (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          GUCCICLIPS_NO_BROWSER=1 dist/GucciClips.app/Contents/MacOS/GucciClips &
+          python packaging/check_app.py
+          kill %1; wait || true
+
+      - name: Make macOS disk image
+        if: runner.os == 'macOS'
+        run: |
+          mkdir dmg && cp -R dist/GucciClips.app dmg/ && ln -s /Applications dmg/Applications
+          # hdiutil sometimes fails with "Resource busy" on CI machines: retry.
+          for i in 1 2 3 4 5; do
+            hdiutil create -volname GucciClips -srcfolder dmg -ov -format UDZO dist/${{ matrix.artifact }} && break
+            echo "hdiutil failed (attempt $i), retrying"; sleep 10
+          done
+          test -f dist/${{ matrix.artifact }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref_type == 'tag' || inputs.version != ''
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Checksums (the app verifies downloads against these)
+        run: cd artifacts && sha256sum GucciClips-* > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Work out the release tag
+        run: |
+          v="${APP_VERSION#v}"
+          echo "TAG=v$v" >> "$GITHUB_ENV"
+      - uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ env.TAG }}
+          target_commitish: ${{ github.sha }}
+          name: GucciClips ${{ env.TAG }}
+          files: artifacts/*
+          generate_release_notes: true
+          make_latest: true
