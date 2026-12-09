@@ -73,6 +73,14 @@ class Api:
             return True
         return False
 
+    def reveal_path(self, path: str):
+        """Show a clip saved in an earlier session (only inside the clips folder)."""
+        p = Path(path).resolve()
+        if p.is_file() and paths.export_dir().resolve() in p.parents:
+            _open_folder(p)
+            return True
+        return False
+
     def open_export_folder(self):
         _open_folder(paths.export_dir())
         return str(paths.export_dir())
@@ -102,5 +110,11 @@ def main() -> None:
         "GucciClips", url, js_api=api, width=1320, height=900, min_size=(900, 640),
         background_color="#14060E",
     )
+    from .updater import UPDATER
+
+    UPDATER.on_quit = api.window.destroy
+    UPDATER.start_background()
     webview.start(private_mode=False)
+    # Window closed: if an update finished downloading, install it quietly now.
+    UPDATER.install_on_exit()
     server.should_exit = True

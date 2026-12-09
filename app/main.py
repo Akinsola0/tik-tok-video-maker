@@ -16,7 +16,10 @@ from pydantic import BaseModel, Field
 from . import captions as cap
 from . import paths
 from . import processing as proc
+from . import projects
 from .specs import FRAMINGS, PLATFORMS, QUALITIES
+from .updater import UPDATER
+from .version import __version__
 
 MAX_UPLOAD_BYTES = 20 * 1024 ** 3  # 20 GB
 ID_RE = re.compile(r"[0-9a-f]{12}")
@@ -66,6 +69,7 @@ def config():
             "can_burn": cap.ffmpeg_can_burn(),
         },
         "desktop": proc.SETTINGS["export_to_videos"],
+        "version": __version__,
         "export_dir": str(paths.export_dir()),
     }
 
@@ -212,6 +216,110 @@ def download(job_id: str, filename: str):
         raise HTTPException(404, "File not found.")
     media = "video/mp4" if filename.endswith(".mp4") else "application/x-subrip"
     return FileResponse(path, media_type=media, filename=filename)
+
+
+
+# ------------------------------------------------------------------ projects
+
+class ProjectSave(BaseModel):
+    name: str = ""
+    source_id: str | None = None
+    url: str | None = None
+    state: dict = Field(default_factory=dict)
+
+
+def _project_error(exc: Exception) -> HTTPException:
+    return HTTPException(404 if "not found" in str(exc).lower() else 400, str(exc))
+
+
+@app.get("/api/projects")
+def list_projects():
+    return {"projects": projects.list_all()}
+
+
+@app.post("/api/projects/new")
+def new_project():
+    return {"id": projects.new_id()}
+
+
+@app.put("/api/projects/{pid}")
+def save_project(pid: str, req: ProjectSave):
+    # The server records file paths itself from the loaded source, so the
+    # page never sends a path.
+    if req.source_id and req.source_id in proc.SOURCES:
+        src = proc.SOURCES[req.source_id]
+        source = {"kind": "upload" if src.owned else "file", "path": str(src.path), "name": src.name}
+    elif req.url:
+        try:
+            proc.youtube_video_id(req.url)
+        except proc.UserError as exc:
+            raise _bad(exc)
+        source = {"kind": "url", "url": req.url, "name": req.name}
+    else:
+        source = {}
+    try:
+        data = projects.save(pid, name=req.name, source=source, state=req.state)
+    except projects.ProjectError as exc:
+        raise _project_error(exc)
+    return {"id": pid, "updated": data["updated"]}
+
+
+@app.post("/api/projects/{pid}/open")
+def open_project(pid: str):
+    """Load a saved project and re-open its video if it's still there."""
+    try:
+        data = projects.load(pid)
+    except projects.ProjectError as exc:
+        raise _project_error(exc)
+    src = data.get("source") or {}
+    result = {"project": {k: data.get(k) for k in ("id", "name", "updated", "state")},
+              "source_kind": src.get("kind"), "source": None, "source_missing": False}
+    if src.get("kind") in ("file", "upload"):
+        path = Path(src.get("path", ""))
+        existing = next((s for s in proc.SOURCES.values() if s.path == path), None)
+        try:
+            s = existing or proc.register_source(path, src.get("name") or path.stem, owned=src["kind"] == "upload")
+            result["source"] = {**_source_payload(s), "media_url": f"/api/sources/{s.id}/media"}
+        except proc.UserError:
+            result["source_missing"] = True
+            result["missing_name"] = src.get("name") or path.name
+    elif src.get("kind") == "url":
+        result["url"] = src.get("url")
+    # Which previously exported clips are still on disk?
+    for clip in (result["project"]["state"] or {}).get("clips") or []:
+        clip["exists"] = bool(clip.get("saved_to")) and Path(clip["saved_to"]).is_file()
+    return result
+
+
+@app.delete("/api/projects/{pid}")
+def delete_project(pid: str):
+    try:
+        projects.delete(pid)
+    except projects.ProjectError as exc:
+        raise _project_error(exc)
+    return {"ok": True}
+
+
+# ------------------------------------------------------------------- updates
+
+@app.get("/api/update")
+def update_status():
+    return UPDATER.public()
+
+
+@app.post("/api/update/check")
+def update_check():
+    import threading
+    if UPDATER.enabled and UPDATER.state not in ("checking", "downloading", "ready"):
+        threading.Thread(target=UPDATER.check, daemon=True).start()
+    return UPDATER.public()
+
+
+@app.post("/api/update/restart")
+def update_restart():
+    if not UPDATER.restart_to_update():
+        raise HTTPException(400, "No update is ready to install yet.")
+    return UPDATER.public()
 
 
 app.mount("/fonts", StaticFiles(directory=paths.FONTS), name="fonts")

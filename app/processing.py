@@ -598,11 +598,17 @@ def _run_job(job: Job, a: dict) -> None:
 
 
 def cleanup_old(max_age_hours: float = 24) -> None:
-    """Remove old working files (never the user's exported clips)."""
-    cutoff = time.time() - max_age_hours * 3600
-    for folder in (OUTPUTS, UPLOADS, DOWNLOADS):
+    """Remove old working files. Never touches exported clips, and keeps
+    uploads that a saved project still uses. YouTube downloads are kept a
+    week (they're re-downloaded automatically if a project needs them)."""
+    from .projects import referenced_files
+
+    keep = referenced_files()
+    now = time.time()
+    for folder, hours in ((OUTPUTS, max_age_hours), (UPLOADS, max_age_hours), (DOWNLOADS, 7 * 24)):
         if not folder.exists():
             continue
         for p in folder.iterdir():
-            if p.stat().st_mtime < cutoff:
-                shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)
+            if p.resolve() in keep or p.stat().st_mtime >= now - hours * 3600:
+                continue
+            shutil.rmtree(p, ignore_errors=True) if p.is_dir() else p.unlink(missing_ok=True)

@@ -15,8 +15,25 @@
       <span class="wordmark">Gucci<span>Clips</span></span>
     </a>
     <span class="tagline">Your best moments, made vertical.</span>
+    <span class="save-status" id="save-status" aria-live="polite"></span>
+    <button class="btn ghost small" id="projects-btn">📁 My projects</button>
     <button class="btn ghost small desktop-only hidden" id="open-folder">Open clips folder</button>
   </header>
+
+  <div class="update-banner hidden" id="update-banner" role="status">
+    <span id="update-text"></span>
+    <button class="btn primary small hidden" id="update-restart">Restart to update</button>
+  </div>
+
+  <dialog id="projects-dialog">
+    <div class="dlg-head">
+      <h2>My projects</h2>
+      <button class="btn ghost small" id="projects-close" aria-label="Close">✕</button>
+    </div>
+    <button class="btn primary wide" id="new-project">+ New project</button>
+    <ul id="project-list"></ul>
+    <p class="hint">Your work saves automatically on this computer as you go, and stays saved when GucciClips updates.</p>
+  </dialog>
 
   <main class="layout">
     <section class="hero">
@@ -197,6 +214,10 @@
           </div>
           <ul class="warnings" id="job-warnings"></ul>
           <div class="outputs" id="outputs"></div>
+          <div class="history hidden" id="history-wrap">
+            <h3>Clips made in this project</h3>
+            <ul id="clip-history"></ul>
+          </div>
         </section>
       </div>
     </div>
@@ -223,7 +244,9 @@
     </section>
   </main>
 
-  <footer class="footer">GucciClips · made for creators · runs privately on your computer</footer>
+  <footer class="footer">GucciClips <span id="app-version"></span> · made for creators · runs privately on your computer
+    <span class="hidden" id="update-links"> · <a href="#" id="check-updates">Check for updates</a> <span id="update-status"></span></span>
+  </footer>
 
   <template id="output-tpl">
     <article class="output">

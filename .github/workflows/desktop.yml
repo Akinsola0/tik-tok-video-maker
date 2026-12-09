@@ -1,15 +1,25 @@
 name: Build desktop app
 
-# Run manually (Actions tab → "Build desktop app" → Run workflow), on pushes to
-# the development branch, or push a tag like v1.0.0 to publish a GitHub Release.
+# Publishing an update (installed apps pick it up automatically):
+#   Actions tab → "Build desktop app" → Run workflow → type a new version
+#   (e.g. 1.0.1) → Run. Or push a tag like v1.0.1.
+# Pushes to the development branch build test installers without releasing.
 on:
   workflow_dispatch:
+    inputs:
+      version:
+        description: "Version to release, e.g. 1.0.1 (leave empty for a test build)"
+        required: false
+        default: ""
   push:
     tags: ["v*"]
     branches: ["claude/sleepy-gauss-cshyo4"]
 
 permissions:
   contents: write
+
+env:
+  APP_VERSION: ${{ github.ref_type == 'tag' && github.ref_name || inputs.version || '' }}
 
 jobs:
   build:
@@ -43,6 +53,14 @@ jobs:
           export PATH="$PWD/packaging/bin:$PATH"
           python -m pytest -q -k "not auto_captions_end_to_end"
 
+      - name: Stamp version number
+        if: env.APP_VERSION != ''
+        shell: bash
+        run: |
+          v="${APP_VERSION#v}"
+          echo "__version__ = \"$v\"" > app/version.py
+          cat app/version.py
+
       - name: Build app with PyInstaller
         run: pyinstaller packaging/gucciclips.spec --noconfirm
 
@@ -51,9 +69,41 @@ jobs:
         shell: pwsh
         run: |
           choco install innosetup -y --no-progress
-          $version = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}".TrimStart("v") } else { "1.0.0" }
+          $version = (python -c "from app.version import __version__; print(__version__)")
           & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" packaging\windows-installer.iss
           Move-Item dist\GucciClips-Setup.exe dist\${{ matrix.artifact }}
+
+      - name: Smoke test - install silently and start the app (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Start-Process "dist\${{ matrix.artifact }}" -ArgumentList '/VERYSILENT','/SUPPRESSMSGBOXES','/NORESTART' -Wait
+          $exe = "$env:LOCALAPPDATA\Programs\GucciClips\GucciClips.exe"
+          if (!(Test-Path $exe)) { throw "installer did not install $exe" }
+          $env:GUCCICLIPS_NO_BROWSER = "1"
+          $p = Start-Process $exe -PassThru
+          $ok = $false
+          for ($i = 0; $i -lt 60; $i++) {
+            Start-Sleep 2
+            try { $cfg = Invoke-RestMethod http://127.0.0.1:8765/api/config; $ok = $true; break } catch {}
+          }
+          if (!$ok) { throw "installed app did not start" }
+          $upd = Invoke-RestMethod http://127.0.0.1:8765/api/update
+          "version $($cfg.version), can burn captions: $($cfg.captions.can_burn), updater enabled: $($upd.enabled)"
+          if (!$cfg.captions.can_burn) { throw "captions not available in installed app" }
+          if (!$upd.enabled) { throw "auto-update not enabled in installed app" }
+          Stop-Process $p -Force
+
+      - name: Smoke test - start the app (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          GUCCICLIPS_NO_BROWSER=1 dist/GucciClips.app/Contents/MacOS/GucciClips &
+          for i in $(seq 60); do sleep 2; curl -sf http://127.0.0.1:8765/api/config > cfg.json && break; done
+          cat cfg.json | head -c 300; echo
+          curl -sf http://127.0.0.1:8765/api/update
+          grep -q '"can_burn":true' cfg.json
+          curl -sf http://127.0.0.1:8765/api/update | grep -q '"enabled":true'
+          kill %1
 
       - name: Make macOS disk image
         if: runner.os == 'macOS'
@@ -69,14 +119,24 @@ jobs:
 
   release:
     needs: build
-    if: github.ref_type == 'tag'
+    if: github.ref_type == 'tag' || inputs.version != ''
     runs-on: ubuntu-latest
     steps:
       - uses: actions/download-artifact@v4
         with:
           path: artifacts
           merge-multiple: true
+      - name: Checksums (the app verifies downloads against these)
+        run: cd artifacts && sha256sum GucciClips-* > SHA256SUMS.txt && cat SHA256SUMS.txt
+      - name: Work out the release tag
+        run: |
+          v="${APP_VERSION#v}"
+          echo "TAG=v$v" >> "$GITHUB_ENV"
       - uses: softprops/action-gh-release@v2
         with:
+          tag_name: ${{ env.TAG }}
+          target_commitish: ${{ github.sha }}
+          name: GucciClips ${{ env.TAG }}
           files: artifacts/*
           generate_release_notes: true
+          make_latest: true

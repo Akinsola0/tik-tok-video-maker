@@ -15,6 +15,9 @@
     caps: null,         // {chunks, clipStart, clipEnd, key, language}
     highlight: "pink",
     previewStop: null,
+    projectId: null,    // current saved project
+    restoring: false,   // true while a project is being re-opened (no autosave)
+    clips: [],          // history of exported clips in this project
   };
   const video = $("#video");
   const canvas = $("#frame-preview");
@@ -160,10 +163,12 @@
   }
 
   function afterSourceReady(info) {
+    $("#source-missing")?.remove();
     showSourceMeta(info);
     const end = parseTime($("#end").value);
-    if (!(end <= info.duration)) $("#end").value = fmt(Math.min(30, info.duration));
+    if (!state.restoring && !(end <= info.duration)) $("#end").value = fmt(Math.min(30, info.duration));
     updateReady();
+    scheduleSave();
   }
 
   // ---------------------------------------------------------- YouTube URL
@@ -188,9 +193,12 @@
     });
   }
 
-  $("#url-form").addEventListener("submit", async (ev) => {
+  $("#url-form").addEventListener("submit", (ev) => {
     ev.preventDefault();
-    const url = $("#url-input").value;
+    loadUrl($("#url-input").value);
+  });
+
+  async function loadUrl(url) {
     const id = ytId(url);
     if (!id || !/^[\w-]{11}$/.test(id)) { alert("That doesn't look like a YouTube video link."); return; }
     resetSource();
@@ -222,7 +230,8 @@
       $("#source-meta").classList.remove("hidden");
     }
     updateReady();
-  });
+    scheduleSave();
+  }
 
   function resetSource() {
     if (state.ytPlayer?.destroy) state.ytPlayer.destroy();
@@ -326,6 +335,7 @@
       `<button class="swatch ${k === state.highlight ? "active" : ""} ${k === "navy" ? "dark" : ""}" data-hl="${k}" title="${k}" style="background:#${hex}"></button>`).join("");
     $$(".swatch").forEach((b) => b.addEventListener("click", () => {
       state.highlight = b.dataset.hl;
+      scheduleSave();
       $$(".swatch").forEach((x) => x.classList.toggle("active", x === b));
     }));
   }
@@ -343,6 +353,7 @@
       const res = await api("/api/captions/regroup", { chunks: collectChunks(true), style: radio("cap-style") });
       state.caps.chunks = res.chunks;
       renderCaptionList();
+      scheduleSave();
     } catch (e) { console.warn(e); }
   }));
 
@@ -372,6 +383,7 @@
       $("#cap-cancel").classList.add("hidden");
       $("#cap-message").textContent = done.message + (done.warnings.length ? ` ${done.warnings.join(" ")}` : "");
       renderCaptionList();
+      scheduleSave();
       // mark model as downloaded
       const opt = $(`#cap-model option[value="${body.model}"]`);
       if (opt && !opt.textContent.endsWith("✓")) opt.textContent += " ✓";
@@ -574,6 +586,14 @@
       state.job.status = "done";
       $("#cancel-btn").classList.add("hidden");
       renderOutputs(done);
+      // remember exported clips in the project
+      const now = Date.now();
+      state.clips = [...done.outputs.map((o) => ({
+        label: o.label, file: o.file, saved_to: o.saved_to, bytes: o.bytes, width: o.width,
+        height: o.height, duration: o.duration, captions: o.captions, date: now,
+      })), ...state.clips].slice(0, 50);
+      renderClipHistory();
+      saveNow();
     } catch (e) {
       $("#job-progress").classList.add("error");
       setProgress(1, e.message);
@@ -617,6 +637,200 @@
     }
   }
 
+  // -------------------------------------------------- clip history
+  function renderClipHistory() {
+    const list = $("#clip-history");
+    const past = state.clips;
+    $("#history-wrap").classList.toggle("hidden", !past.length);
+    list.innerHTML = "";
+    for (const c of past) {
+      const li = document.createElement("li");
+      const when = new Date(c.date).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+      li.innerHTML = `<div><b>${esc(c.label)}</b> <span class="muted">${c.width}×${c.height} · ${short(c.duration)} · ${bytes(c.bytes)}${c.captions ? " · captions" : ""}</span><br><small class="muted">${esc(when)}</small></div>`;
+      if (state.desktop && c.saved_to && c.exists !== false) {
+        const b = document.createElement("button");
+        b.className = "btn ghost small";
+        b.textContent = "Show in folder";
+        b.addEventListener("click", async () => {
+          if (!(await window.pywebview.api.reveal_path(c.saved_to))) { b.textContent = "File moved or deleted"; b.disabled = true; }
+        });
+        li.append(b);
+      } else if (c.exists === false) {
+        li.insertAdjacentHTML("beforeend", `<small class="muted">File moved or deleted</small>`);
+      }
+      list.append(li);
+    }
+    if (past.length) $("#step-output").classList.remove("hidden");
+    if (past.length && !state.job) $("#job-progress").classList.add("hidden");
+  }
+
+  // ------------------------------------------------------- autosave
+  let saveTimer = null;
+  function collectState() {
+    return {
+      tab: $(".tab.active")?.dataset.tab, url: $("#url-input").value,
+      start: $("#start").value, end: $("#end").value,
+      platforms: selectedPlatforms(), quality: radio("quality"), framing: radio("framing"),
+      crop_position: $("#crop-pos").value, preset: $("#preset").value,
+      cap_on: capsOn(), cap_style: radio("cap-style"), highlight: state.highlight,
+      cap_position: $("#cap-position").value, cap_language: $("#cap-language").value, cap_model: $("#cap-model").value,
+      caps: state.caps ? { chunks: state.caps.chunks, clipStart: state.caps.clipStart, clipEnd: state.caps.clipEnd,
+                           language: state.caps.language, valid: capsReady() } : null,
+      clips: state.clips.map(({ exists, ...c }) => c),
+    };
+  }
+
+  function setSaveStatus(text, cls = "") {
+    const el = $("#save-status");
+    el.textContent = text;
+    el.className = `save-status ${cls}`;
+  }
+
+  function scheduleSave() {
+    if (state.restoring || !state.source) return;
+    clearTimeout(saveTimer);
+    setSaveStatus("Saving…");
+    saveTimer = setTimeout(saveNow, 700);
+  }
+
+  async function saveNow() {
+    clearTimeout(saveTimer);
+    if (state.restoring || !state.source) return;
+    try {
+      if (!state.projectId) state.projectId = (await api("/api/projects/new", {})).id;
+      const body = { name: state.source.name, state: collectState() };
+      if (state.source.type === "file") body.source_id = state.source.sourceId; else body.url = state.source.url;
+      if (state.source.type === "file" && !state.source.sourceId) return; // still uploading
+      await fetch(`/api/projects/${state.projectId}`, {
+        method: "PUT", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body),
+      }).then((r) => { if (!r.ok) throw new Error(); });
+      setSaveStatus(`Saved ✓ ${new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" })}`, "ok");
+    } catch {
+      setSaveStatus("Not saved, will retry", "bad");
+      saveTimer = setTimeout(saveNow, 5000);
+    }
+  }
+  // Any edit anywhere in the page (times, settings, caption text) autosaves.
+  document.addEventListener("input", (e) => { if (!e.target.closest("dialog")) scheduleSave(); }, true);
+  document.addEventListener("change", (e) => { if (!e.target.closest("dialog")) scheduleSave(); }, true);
+  window.addEventListener("beforeunload", () => { if (saveTimer) saveNow(); });
+
+  // ---------------------------------------------------- open project
+  async function openProject(id) {
+    state.restoring = true;
+    try {
+      const res = await api(`/api/projects/${id}/open`, {});
+      state.projectId = id;
+      const st = res.project.state || {};
+      // settings
+      $$("input[name=platform]").forEach((i) => (i.checked = (st.platforms || ["tiktok", "instagram"]).includes(i.value)));
+      const setRadio = (name, v) => { const el = v && $(`input[name=${name}][value="${v}"]`); if (el) el.checked = true; };
+      setRadio("quality", st.quality); setRadio("framing", st.framing); setRadio("cap-style", st.cap_style);
+      if (st.crop_position) $("#crop-pos").value = st.crop_position;
+      if (st.preset) $("#preset").value = st.preset;
+      if (st.cap_position) $("#cap-position").value = st.cap_position;
+      if (st.cap_language !== undefined) $("#cap-language").value = st.cap_language;
+      if (st.cap_model) $("#cap-model").value = st.cap_model;
+      if (st.highlight) { state.highlight = st.highlight; $$(".swatch").forEach((x) => x.classList.toggle("active", x.dataset.hl === st.highlight)); }
+      if (st.cap_on === false) { $("#cap-on").checked = false; }
+      $("#cap-on").dispatchEvent(new Event("change"));
+      $("#crop-pos-wrap").classList.toggle("hidden", radio("framing") !== "crop");
+      $("#hl-field").classList.toggle("disabled", radio("cap-style") !== "pop");
+
+      // source
+      if (res.source) {
+        resetSource();
+        showVideoPlayer();
+        state.source = { type: "file", sourceId: res.source.source_id, name: res.source.name, info: res.source.source };
+        video.src = res.source.media_url;
+        afterSourceReady(res.source.source);
+      } else if (res.url) {
+        $$(".tab").forEach((t) => t.classList.toggle("active", t.dataset.tab === "url"));
+        $$(".tabpanel").forEach((p) => p.classList.toggle("hidden", p.dataset.panel !== "url"));
+        $("#url-input").value = res.url;
+        await loadUrl(res.url);
+      } else if (res.source_missing) {
+        $("#step-source h2").insertAdjacentHTML("afterend",
+          `<div class="notice" id="source-missing">Couldn't find “${esc(res.missing_name)}”. It may have been moved or deleted. Add the video again; your times, captions and settings are kept.</div>`);
+      }
+      $("#start").value = st.start ?? $("#start").value;
+      $("#end").value = st.end ?? $("#end").value;
+
+      // captions (re-linked to the re-opened video if they matched it when saved)
+      if (st.caps?.chunks) {
+        state.caps = { ...st.caps, key: st.caps.valid && state.source ? sourceKey() : "stale" };
+        renderCaptionList();
+      }
+      state.clips = st.clips || [];
+      renderClipHistory();
+      setSaveStatus(`Opened “${res.project.name}”`, "ok");
+    } catch (e) {
+      setSaveStatus("Couldn't open that project", "bad");
+    }
+    state.restoring = false;
+    updateReady();
+  }
+
+  // ---------------------------------------------------- projects dialog
+  const dlg = $("#projects-dialog");
+  $("#projects-btn").addEventListener("click", async () => {
+    await saveNow();
+    const { projects } = await api("/api/projects");
+    const list = $("#project-list");
+    list.innerHTML = projects.length ? "" : `<li class="muted">No saved projects yet. Add a video and it saves automatically.</li>`;
+    for (const p of projects) {
+      const li = document.createElement("li");
+      li.className = p.id === state.projectId ? "current" : "";
+      const when = new Date(p.updated * 1000).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
+      li.innerHTML = `<button class="proj-open"><b>${esc(p.name || "Untitled")}</b><small>${p.source_kind === "url" ? "YouTube" : "Video file"} · ${esc(p.start || "0")}–${esc(p.end || "")} · ${p.clips} clip${p.clips === 1 ? "" : "s"} · ${esc(when)}</small></button><button class="btn ghost small proj-del" title="Delete project">Delete</button>`;
+      $(".proj-open", li).addEventListener("click", () => { location.href = `/?project=${p.id}`; });
+      $(".proj-del", li).addEventListener("click", async () => {
+        if (!confirm(`Delete the project “${p.name}”? Your exported clips are not deleted.`)) return;
+        await fetch(`/api/projects/${p.id}`, { method: "DELETE" });
+        li.remove();
+        if (p.id === state.projectId) state.projectId = null;
+      });
+      list.append(li);
+    }
+    dlg.showModal();
+  });
+  $("#projects-close").addEventListener("click", () => dlg.close());
+  $("#new-project").addEventListener("click", async () => { await saveNow(); location.href = "/?new=1"; });
+
+  // ---------------------------------------------------------- updates
+  let updatePoll = null;
+  async function refreshUpdate() {
+    let u;
+    try { u = await api("/api/update"); } catch { return; }
+    const banner = $("#update-banner");
+    const txt = $("#update-text");
+    const btn = $("#update-restart");
+    $("#update-status").textContent = {
+      checking: "Checking…", uptodate: "You're up to date.", error: u.error, downloading: "Downloading update…",
+      ready: `Version ${u.latest} ready.`, available: `Version ${u.latest} available.`,
+    }[u.state] || "";
+    if (u.state === "downloading") {
+      banner.classList.remove("hidden"); btn.classList.add("hidden");
+      txt.textContent = `Downloading GucciClips ${u.latest}… ${Math.round(u.progress * 100)}%`;
+    } else if (u.state === "ready") {
+      banner.classList.remove("hidden"); btn.classList.remove("hidden");
+      txt.textContent = `GucciClips ${u.latest} is ready. Restart now, or it installs when you close the app. Your work is saved.`;
+    } else banner.classList.add("hidden");
+    clearTimeout(updatePoll);
+    updatePoll = setTimeout(refreshUpdate, ["checking", "downloading"].includes(u.state) ? 1500 : 60000);
+  }
+  $("#update-restart").addEventListener("click", async () => {
+    $("#update-restart").disabled = true;
+    $("#update-text").textContent = "Saving your work and installing…";
+    await saveNow();
+    try { await api("/api/update/restart", {}); } catch (e) { $("#update-text").textContent = e.message; $("#update-restart").disabled = false; }
+  });
+  $("#check-updates").addEventListener("click", async (e) => {
+    e.preventDefault();
+    await api("/api/update/check", {});
+    refreshUpdate();
+  });
+
   // ------------------------------------------------------------- boot
   $("#open-folder").addEventListener("click", () => window.pywebview?.api.open_export_folder());
 
@@ -625,17 +839,31 @@
     state.desktop = true;
     fileInput.disabled = true;   // clicks go to the native picker
     $$(".desktop-only").forEach((el) => el.classList.remove("hidden"));
+    renderClipHistory();
   }
   window.addEventListener("pywebviewready", enableDesktop);
 
-  api("/api/config").then((cfg) => {
-    state.config = cfg;
-    setupCaptionControls(cfg);
-    if (!cfg.captions.can_burn) {
-      $("#cap-body").insertAdjacentHTML("afterbegin", `<div class="notice">This ffmpeg can't draw captions onto video, so they'll be saved as an .srt file you can upload with the clip.</div>`);
-    }
-    if (cfg.desktop) enableDesktop();
-  }).catch(() => {});
+  (async () => {
+    try {
+      const cfg = await api("/api/config");
+      state.config = cfg;
+      setupCaptionControls(cfg);
+      $("#app-version").textContent = `v${cfg.version}`;
+      if (!cfg.captions.can_burn) {
+        $("#cap-body").insertAdjacentHTML("afterbegin", `<div class="notice">This ffmpeg can't draw captions onto video, so they'll be saved as an .srt file you can upload with the clip.</div>`);
+      }
+      if (cfg.desktop) enableDesktop();
+      const upd = await api("/api/update");
+      if (upd.enabled) { $("#update-links").classList.remove("hidden"); refreshUpdate(); }
 
-  updateReady();
+      // Re-open your work: ?project=…, or else the most recent project.
+      const params = new URLSearchParams(location.search);
+      history.replaceState(null, "", "/");
+      if (!params.has("new")) {
+        const id = params.get("project") || (await api("/api/projects")).projects[0]?.id;
+        if (id) await openProject(id);
+      }
+    } catch (e) { console.warn(e); }
+    updateReady();
+  })();
 })();

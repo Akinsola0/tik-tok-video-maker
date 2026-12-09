@@ -20,6 +20,8 @@ UninstallDisplayIcon={app}\GucciClips.exe
 Compression=lzma2/max
 SolidCompression=yes
 WizardStyle=modern
+CloseApplications=force
+RestartApplications=no
 ArchitecturesInstallIn64BitMode=x64compatible
 
 [Tasks]
@@ -34,3 +36,11 @@ Name: "{autodesktop}\{#AppName}"; Filename: "{app}\GucciClips.exe"; Tasks: deskt
 
 [Run]
 Filename: "{app}\GucciClips.exe"; Description: "Launch GucciClips"; Flags: nowait postinstall skipifsilent
+; After an auto-update ("Restart to update") reopen the app automatically.
+Filename: "{app}\GucciClips.exe"; Flags: nowait; Check: ShouldRelaunch
+
+[Code]
+function ShouldRelaunch: Boolean;
+begin
+  Result := WizardSilent and (ExpandConstant('{param:RELAUNCH|0}') = '1');
+end;
