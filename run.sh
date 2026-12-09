@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# ClipShift launcher for macOS / Linux.
+# GucciClips launcher for macOS / Linux (run from source).
+# Prefer the ready-made installers from the GitHub Releases page.
 set -e
 cd "$(dirname "$0")"
 if ! command -v ffmpeg >/dev/null; then
@@ -9,11 +10,11 @@ if ! command -v ffmpeg >/dev/null; then
   exit 1
 fi
 if [ ! -d .venv ]; then
-  echo "First run: setting up ClipShift…"
+  echo "First run: setting up GucciClips (this takes a minute)…"
   python3 -m venv .venv
   .venv/bin/pip install -q --upgrade pip
   .venv/bin/pip install -q -r requirements.txt
 fi
 # Keep yt-dlp current; YouTube changes often and old versions break.
 .venv/bin/pip install -q --upgrade "yt-dlp[default]" || true
-exec .venv/bin/python -m app
+exec .venv/bin/python -m app "$@"

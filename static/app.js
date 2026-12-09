@@ -1,22 +1,26 @@
-/* ClipShift front end: no build step, no dependencies. */
+/* GucciClips front end: no build step, no dependencies. */
 (() => {
   const $ = (s, el = document) => el.querySelector(s);
   const $$ = (s, el = document) => [...el.querySelectorAll(s)];
 
   const state = {
-    source: null,      // {type:'file', uploadId, name, info} | {type:'url', url, videoId, name}
+    config: null,
+    desktop: false,     // running inside the GucciClips desktop window
+    source: null,       // {type:'file', sourceId, name, info} | {type:'url', url, videoId, name, duration}
     uploading: false,
     ytPlayer: null,
-    thumb: null,       // Image for YouTube framing preview
-    job: null,
-    pollTimer: null,
+    thumb: null,
+    job: null,          // render job
+    capJob: null,       // caption job
+    caps: null,         // {chunks, clipStart, clipEnd, key, language}
+    highlight: "pink",
     previewStop: null,
   };
   const video = $("#video");
   const canvas = $("#frame-preview");
   const ctx = canvas.getContext("2d");
 
-  // ------------------------------------------------------------ time utils
+  // ------------------------------------------------------------ utils
   function parseTime(text) {
     text = String(text).trim();
     if (!text) return null;
@@ -30,13 +34,43 @@
     return `${String(h).padStart(2, "0")}:${String(m).padStart(2, "0")}:${ss}`;
   }
   const short = (sec) => (sec >= 3600 ? fmt(sec, { ms: false }) : fmt(sec, { ms: false }).slice(3));
+  const mmss = (sec) => { sec = Math.max(0, sec); return `${String(Math.floor(sec / 60)).padStart(2, "0")}:${(sec % 60).toFixed(1).padStart(4, "0")}`; };
   const bytes = (n) => (n > 1e9 ? `${(n / 1e9).toFixed(2)} GB` : `${(n / 1e6).toFixed(1)} MB`);
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
+  const radio = (name) => $(`input[name=${name}]:checked`).value;
+  const selectedPlatforms = () => $$("input[name=platform]:checked").map((i) => i.value);
+
+  async function api(path, body) {
+    const res = await fetch(path, body === undefined ? {} : { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
+    const data = await res.json().catch(() => ({}));
+    if (!res.ok) throw new Error(data.detail || `Request failed (${res.status})`);
+    return data;
+  }
+
+  // Poll a job until it finishes. onTick gets every update.
+  function pollJob(id, onTick) {
+    return new Promise((resolve, reject) => {
+      const tick = async () => {
+        let job;
+        try { job = await api(`/api/jobs/${id}`); } catch (e) { return reject(new Error("Lost contact with GucciClips. Is it still running?")); }
+        onTick(job);
+        if (job.status === "done") return resolve(job);
+        if (job.status === "error") return reject(new Error(job.message));
+        setTimeout(tick, 700);
+      };
+      tick();
+    });
+  }
 
   // ---------------------------------------------------------- player API
   const player = {
     now() {
       if (state.source?.type === "url" && state.ytPlayer?.getCurrentTime) return state.ytPlayer.getCurrentTime();
       return video.currentTime || 0;
+    },
+    playing() {
+      if (state.source?.type === "url") return state.ytPlayer?.getPlayerState?.() === 1;
+      return !video.paused;
     },
     duration() {
       if (state.source?.type === "url") return state.ytPlayer?.getDuration?.() || state.source.duration || 0;
@@ -58,22 +92,39 @@
     })
   );
 
-  // ---------------------------------------------------------- file upload
+  // ---------------------------------------------------------- local files
   const dz = $("#dropzone");
   const fileInput = $("#file-input");
   ["dragenter", "dragover"].forEach((e) => dz.addEventListener(e, (ev) => { ev.preventDefault(); dz.classList.add("drag"); }));
   ["dragleave", "drop"].forEach((e) => dz.addEventListener(e, (ev) => { ev.preventDefault(); dz.classList.remove("drag"); }));
-  dz.addEventListener("drop", (ev) => ev.dataTransfer.files[0] && handleFile(ev.dataTransfer.files[0]));
-  fileInput.addEventListener("change", () => fileInput.files[0] && handleFile(fileInput.files[0]));
+  dz.addEventListener("drop", (ev) => ev.dataTransfer.files[0] && uploadFile(ev.dataTransfer.files[0]));
+  fileInput.addEventListener("change", () => fileInput.files[0] && uploadFile(fileInput.files[0]));
 
-  function handleFile(file) {
+  // Desktop app: use the native file picker and read the file in place (no copy).
+  dz.addEventListener("click", async (ev) => {
+    if (!state.desktop) return;
+    ev.preventDefault();
+    const res = await window.pywebview.api.pick_video();
+    if (!res) return;
+    if (res.error) { alert(res.error); return; }
+    showVideoPlayer();
     resetSource();
-    state.source = { type: "file", name: file.name.replace(/\.[^.]+$/, ""), info: null, uploadId: null };
-    // Preview locally straight away; upload in the background.
+    state.source = { type: "file", sourceId: res.source_id, name: res.name, info: res.source };
+    video.src = res.media_url;
+    afterSourceReady(res.source);
+  });
+
+  function showVideoPlayer() {
     $("#yt-player").classList.add("hidden");
     video.classList.remove("hidden");
-    video.src = URL.createObjectURL(file);
     $("#player-wrap").classList.remove("hidden");
+  }
+
+  function uploadFile(file) {
+    resetSource();
+    state.source = { type: "file", name: file.name.replace(/\.[^.]+$/, ""), info: null, sourceId: null };
+    showVideoPlayer();
+    video.src = URL.createObjectURL(file);  // preview instantly while uploading
 
     const prog = $("#upload-progress");
     prog.classList.remove("hidden");
@@ -87,7 +138,7 @@
       if (!e.lengthComputable) return;
       const pct = (e.loaded / e.total) * 100;
       $(".bar i", prog).style.width = `${pct}%`;
-      $("span", prog).textContent = pct >= 100 ? "Checking video…" : `Uploading… ${pct.toFixed(0)}%`;
+      $("span", prog).textContent = pct >= 100 ? "Checking video…" : `Loading… ${pct.toFixed(0)}%`;
     };
     xhr.onload = () => {
       state.uploading = false;
@@ -98,15 +149,21 @@
         state.source = null;
       } else {
         prog.classList.add("hidden");
-        state.source.uploadId = data.upload_id;
+        state.source.sourceId = data.source_id;
         state.source.info = data.source;
-        showSourceMeta(data.source);
-        if (parseTime($("#end").value) > data.source.duration) $("#end").value = fmt(Math.min(30, data.source.duration));
+        afterSourceReady(data.source);
       }
       updateReady();
     };
-    xhr.onerror = () => { state.uploading = false; $("span", prog).textContent = "Upload failed: is ClipShift still running?"; updateReady(); };
+    xhr.onerror = () => { state.uploading = false; $("span", prog).textContent = "Upload failed. Is GucciClips still running?"; updateReady(); };
     xhr.send(form);
+  }
+
+  function afterSourceReady(info) {
+    showSourceMeta(info);
+    const end = parseTime($("#end").value);
+    if (!(end <= info.duration)) $("#end").value = fmt(Math.min(30, info.duration));
+    updateReady();
   }
 
   // ---------------------------------------------------------- YouTube URL
@@ -140,10 +197,8 @@
     state.source = { type: "url", url, videoId: id, name: `youtube-${id}` };
     video.classList.add("hidden");
     $("#player-wrap").classList.remove("hidden");
-    // Use the thumbnail for the framing preview.
     state.thumb = new Image();
     state.thumb.src = `https://i.ytimg.com/vi/${id}/hqdefault.jpg`;
-    state.thumb.onload = drawPreview;
     try {
       await loadYouTubeApi();
       const holder = document.createElement("div");
@@ -163,7 +218,7 @@
         },
       });
     } catch (err) {
-      $("#source-meta").innerHTML = `<span class="pill warn">${err.message} You can still type start/end times.</span>`;
+      $("#source-meta").innerHTML = `<span class="pill warn">${esc(err.message)} You can still type start/end times.</span>`;
       $("#source-meta").classList.remove("hidden");
     }
     updateReady();
@@ -173,10 +228,11 @@
     if (state.ytPlayer?.destroy) state.ytPlayer.destroy();
     state.ytPlayer = null;
     state.thumb = null;
-    if (video.src) URL.revokeObjectURL(video.src);
+    if (video.src.startsWith("blob:")) URL.revokeObjectURL(video.src);
     video.removeAttribute("src");
     video.load();
     $("#source-meta").classList.add("hidden");
+    clearCaptions();
   }
 
   function showSourceMeta(s) {
@@ -213,8 +269,9 @@
     }, 100);
   });
 
-  function selectedPlatforms() { return $$("input[name=platform]:checked").map((i) => i.value); }
-  const radio = (name) => $(`input[name=${name}]:checked`).value;
+  const sourceKey = () => `${state.source?.sourceId || state.source?.url}|${$("#start").value}|${$("#end").value}`;
+  const capsOn = () => $("#cap-on").checked;
+  const capsReady = () => state.caps && state.caps.key === sourceKey();
 
   function updateReady() {
     const start = parseTime($("#start").value);
@@ -223,8 +280,8 @@
     const len = end - start;
     let problem = "";
     if (!state.source) problem = "Add a source video to get started.";
-    else if (state.uploading) problem = "Waiting for upload to finish…";
-    else if (state.source.type === "file" && !state.source.uploadId) problem = "Upload failed. Try the file again.";
+    else if (state.uploading) problem = "Waiting for the video to finish loading…";
+    else if (state.source.type === "file" && !state.source.sourceId) problem = "Loading failed. Try the file again.";
     else if (Number.isNaN(start) || Number.isNaN(end) || start === null || end === null) problem = "Enter valid start and end times.";
     else if (len < 1) problem = "End time must be at least 1 second after the start.";
     else if (dur && start >= dur) problem = `Start is past the end of the video (${short(dur)}).`;
@@ -236,27 +293,150 @@
     const badges = [];
     if (len > 0) {
       const tk = len <= 600 ? ["good", "TikTok ✓"] : len <= 3600 ? ["warn", "TikTok: desktop upload only (over 10 min)"] : ["bad", "TikTok: over 60 min"];
-      const ig = len <= 90 ? ["good", "Reels ✓"] : len <= 180 ? ["good", "Reels ✓ (under 3 min)"] : len <= 1200 ? ["warn", "Reels: over 3 min, not recommended to new viewers"] : ["bad", "Reels: over 20 min"];
+      const ig = len <= 180 ? ["good", "Reels ✓"] : len <= 1200 ? ["warn", "Reels: over 3 min, not recommended to new viewers"] : ["bad", "Reels: over 20 min"];
       if (selectedPlatforms().includes("tiktok")) badges.push(tk);
       if (selectedPlatforms().includes("instagram")) badges.push(ig);
     }
     $("#fit-badges").innerHTML = badges.map(([c, t]) => `<span class="pill ${c}">${t}</span>`).join("");
 
+    // captions
+    const capBusy = state.capJob === "running";
+    const timesOk = !problem || problem === "Choose at least one platform.";
+    $("#cap-generate").disabled = !capsOn() || !timesOk || capBusy;
+    $("#cap-generate").textContent = state.caps ? "↻ Regenerate captions" : "✨ Generate captions";
+    $("#cap-stale").classList.toggle("hidden", !(capsOn() && state.caps && !capsReady()));
+    if (!problem && capsOn() && !capsReady()) {
+      problem = capBusy ? "Making captions…" : "Generate captions first (or switch captions off).";
+    }
+
     $("#render-btn").disabled = !!problem || state.job?.status === "running";
     const q = radio("quality") === "4k" ? "4K (2160×3840)" : "1080p (1080×1920)";
-    $("#render-hint").textContent = problem || `Renders one ${q} MP4 per platform, ${short(len)} long.`;
+    const withCaps = capsOn() && capsReady() ? " with captions" : "";
+    $("#render-hint").textContent = problem || `Renders one ${q} MP4 per platform${withCaps}, ${short(len)} long.`;
+  }
+
+  // ------------------------------------------------------------ captions
+  function setupCaptionControls(cfg) {
+    const c = cfg.captions;
+    $("#cap-language").innerHTML = Object.entries(c.languages).map(([k, v]) => `<option value="${k}">${esc(v)}</option>`).join("");
+    $("#cap-model").innerHTML = Object.entries(c.models).map(([k, m]) =>
+      `<option value="${k}" ${k === "small" ? "selected" : ""}>${esc(m.label.split(" (")[0])}${m.downloaded ? " ✓" : ""}</option>`).join("");
+    $("#cap-model").title = Object.values(c.models).map((m) => m.label).join("\n");
+    $("#swatches").innerHTML = Object.entries(c.highlights).map(([k, hex]) =>
+      `<button class="swatch ${k === state.highlight ? "active" : ""}" data-hl="${k}" title="${k}" style="background:#${hex}"></button>`).join("");
+    $$(".swatch").forEach((b) => b.addEventListener("click", () => {
+      state.highlight = b.dataset.hl;
+      $$(".swatch").forEach((x) => x.classList.toggle("active", x === b));
+    }));
+  }
+
+  $("#cap-on").addEventListener("change", () => {
+    $("#cap-body").classList.toggle("hidden", !capsOn());
+    $(".switch b").textContent = capsOn() ? "On" : "Off";
+    updateReady();
+  });
+
+  $$("input[name=cap-style]").forEach((i) => i.addEventListener("change", async () => {
+    $("#hl-field").classList.toggle("disabled", radio("cap-style") !== "pop");
+    if (!state.caps?.chunks.length) return;
+    try {
+      const res = await api("/api/captions/regroup", { chunks: collectChunks(true), style: radio("cap-style") });
+      state.caps.chunks = res.chunks;
+      renderCaptionList();
+    } catch (e) { console.warn(e); }
+  }));
+
+  $("#cap-generate").addEventListener("click", async () => {
+    const body = {
+      start: $("#start").value, end: $("#end").value, model: $("#cap-model").value,
+      language: $("#cap-language").value, style: radio("cap-style"),
+    };
+    if (state.source.type === "file") body.source_id = state.source.sourceId; else body.url = state.source.url;
+    const key = sourceKey();
+    const prog = $("#cap-progress");
+    prog.classList.remove("hidden", "error");
+    $("#cap-cancel").classList.remove("hidden");
+    $(".bar i", prog).style.width = "0%";
+    $("#cap-message").textContent = "Starting…";
+    state.capJob = "running";
+    updateReady();
+    try {
+      const job = await api("/api/captions", body);
+      state.capJobId = job.id;
+      const done = await pollJob(job.id, (j) => {
+        $(".bar i", prog).style.width = `${Math.round(j.progress * 100)}%`;
+        $("#cap-message").textContent = j.message;
+      });
+      const r = done.result;
+      state.caps = { chunks: r.chunks, clipStart: r.clip_start, clipEnd: r.clip_end, key, language: r.language_name };
+      $("#cap-cancel").classList.add("hidden");
+      $("#cap-message").textContent = done.message + (done.warnings.length ? ` ${done.warnings.join(" ")}` : "");
+      renderCaptionList();
+      // mark model as downloaded
+      const opt = $(`#cap-model option[value="${body.model}"]`);
+      if (opt && !opt.textContent.endsWith("✓")) opt.textContent += " ✓";
+    } catch (e) {
+      prog.classList.add("error");
+      $("#cap-message").textContent = e.message;
+      $("#cap-cancel").classList.add("hidden");
+    }
+    state.capJob = null;
+    updateReady();
+  });
+  $("#cap-cancel").addEventListener("click", () => state.capJobId && api(`/api/jobs/${state.capJobId}/cancel`, {}));
+
+  function clearCaptions() {
+    state.caps = null;
+    $("#cap-editor").classList.add("hidden");
+    $("#cap-progress").classList.add("hidden");
+    $("#cap-list").innerHTML = "";
+  }
+
+  function renderCaptionList() {
+    const list = $("#cap-list");
+    list.innerHTML = "";
+    const chunks = state.caps.chunks;
+    $("#cap-count").textContent = `${chunks.length} captions · ${state.caps.language}`;
+    chunks.forEach((c, i) => {
+      const li = document.createElement("li");
+      li.dataset.i = i;
+      li.innerHTML = `<time title="Jump here">${mmss(c.start)} – ${mmss(c.end)}</time><input value="${esc(c.text)}" aria-label="Caption ${i + 1}">`;
+      $("time", li).addEventListener("click", () => player.seek(state.caps.clipStart + c.start));
+      $("input", li).addEventListener("input", (e) => {
+        c.text = e.target.value;
+        li.classList.toggle("removed", !c.text.trim());
+      });
+      list.append(li);
+    });
+    $("#cap-editor").classList.toggle("hidden", !chunks.length);
+  }
+
+  function collectChunks(keepEmpty = false) {
+    return (state.caps?.chunks || []).filter((c) => keepEmpty || c.text.trim())
+      .map((c) => ({ start: c.start, end: c.end, text: c.text, words: c.words }));
+  }
+
+  // Which caption (and word) is on screen at clip-relative time t?
+  function captionAt(t) {
+    if (!state.caps || !capsOn()) return null;
+    const c = state.caps.chunks.find((x) => t >= x.start && t < x.end && x.text.trim());
+    if (!c) return null;
+    const words = c.text.trim().split(/\s+/);
+    const orig = (c.words || []).map((w) => w.w).join(" ");
+    let active = -1;
+    if (orig === c.text.trim()) active = c.words.findIndex((w, i) => t >= (i === 0 ? c.start : w.s) && t < (c.words[i + 1]?.s ?? c.end));
+    else active = Math.min(words.length - 1, Math.floor(((t - c.start) / (c.end - c.start)) * words.length));
+    return { chunk: c, words, active };
   }
 
   // ------------------------------------------------------ format controls
   $$("input[name=platform], input[name=quality]").forEach((i) => i.addEventListener("change", updateReady));
   $$("input[name=framing]").forEach((i) => i.addEventListener("change", () => {
     $("#crop-pos-wrap").classList.toggle("hidden", radio("framing") !== "crop");
-    drawPreview();
   }));
   $("#crop-pos").addEventListener("input", () => {
     const v = parseFloat($("#crop-pos").value);
     $("#crop-pos-label").textContent = v < 0.4 ? "Left" : v > 0.6 ? "Right" : "Center";
-    drawPreview();
   });
 
   // Live 9:16 preview, drawn with the same geometry ffmpeg uses.
@@ -264,30 +444,24 @@
     const W = canvas.width, H = canvas.height;
     let src = null, sw = 16, sh = 9;
     if (state.source?.type === "file" && video.videoWidth) { src = video; sw = video.videoWidth; sh = video.videoHeight; }
-    else if (state.thumb?.complete && state.thumb.naturalWidth) {
-      src = state.thumb; sw = state.thumb.naturalWidth; sh = state.thumb.naturalHeight;
-    }
+    else if (state.thumb?.complete && state.thumb.naturalWidth) { src = state.thumb; sw = state.thumb.naturalWidth; sh = sw * 9 / 16; }
     ctx.fillStyle = "#000";
     ctx.fillRect(0, 0, W, H);
     const draw = (x, y, w, h) => {
-      if (src) {
-        // hqdefault thumbnails are 4:3 with letterbox bars; trim them to 16:9.
-        if (src === state.thumb) { const nh = src.naturalHeight, ch = sw * 9 / 16; ctx.drawImage(src, 0, (nh - ch) / 2, sw, ch, x, y, w, h); }
-        else ctx.drawImage(src, x, y, w, h);
-      } else {
+      if (src === state.thumb && src) { const nh = src.naturalHeight; ctx.drawImage(src, 0, (nh - sh) / 2, sw, sh, x, y, w, h); }
+      else if (src) ctx.drawImage(src, x, y, w, h);
+      else {
         const g = ctx.createLinearGradient(x, y, x + w, y + h);
-        g.addColorStop(0, "#7C5CFF"); g.addColorStop(1, "#FF5C8A");
+        g.addColorStop(0, "#FF3E9A"); g.addColorStop(1, "#FF8FC7");
         ctx.fillStyle = g; ctx.fillRect(x, y, w, h);
-        ctx.fillStyle = "rgba(255,255,255,.85)"; ctx.font = "bold 14px sans-serif"; ctx.textAlign = "center";
+        ctx.fillStyle = "rgba(20,6,14,.8)"; ctx.font = "800 15px 'GC Poppins', sans-serif"; ctx.textAlign = "center";
         ctx.fillText("16:9 source", x + w / 2, y + h / 2 + 5);
       }
     };
-    if (src === state.thumb && src) sh = sw * 9 / 16;
     const framing = radio("framing");
     if (framing === "crop") {
       const s = Math.max(W / sw, H / sh), w = sw * s, h = sh * s;
-      const pos = parseFloat($("#crop-pos").value);
-      draw(-(w - W) * pos, -(h - H) / 2, w, h);
+      draw(-(w - W) * parseFloat($("#crop-pos").value), -(h - H) / 2, w, h);
     } else {
       const s = Math.min(W / sw, H / sh), w = sw * s, h = sh * s;
       if (framing === "blur") {
@@ -298,14 +472,72 @@
       }
       draw((W - w) / 2, (H - h) / 2, w, h);
     }
+    drawCaption(W, H);
   }
-  (function loop() {
-    if (state.source?.type === "file" && !video.paused) drawPreview();
+
+  const HL = { pink: "#FF3E9A", yellow: "#FFD60A", green: "#39FF88", white: "#FFFFFF" };
+  function drawCaption(W, H) {
+    if (!state.caps) return;
+    const cur = captionAt(player.now() - state.caps.clipStart);
+    if (!cur) return;
+    const style = radio("cap-style");
+    const spec = {
+      pop: { font: "GC Montserrat Black", size: 0.064, upper: true, outline: 0.0068 },
+      bold: { font: "GC Anton", size: 0.085, upper: true, outline: 0.0065 },
+      clean: { font: "GC Poppins", size: 0.043, upper: false, outline: 0, weight: 800 },
+    }[style];
+    const size = Math.round(H * spec.size);
+    ctx.font = `${spec.weight || 400} ${size}px "${spec.font}", sans-serif`;
+    ctx.textAlign = "left";
+    ctx.textBaseline = "middle";
+    let words = cur.words.map((w) => (spec.upper ? w.toUpperCase().replace(/[.,;:]+$/, "") : w));
+    const maxW = W * 0.82;
+    // simple word wrap
+    const lines = [[]];
+    for (let i = 0; i < words.length; i++) {
+      const test = [...lines.at(-1).map((j) => words[j]), words[i]].join(" ");
+      if (lines.at(-1).length && ctx.measureText(test).width > maxW) lines.push([]);
+      lines.at(-1).push(i);
+    }
+    const lh = size * 1.15;
+    const pos = $("#cap-position").value;
+    const blockH = lh * lines.length;
+    let y0 = pos === "middle" ? H / 2 - blockH / 2 : pos === "top" ? H * 0.14 : H * (1 - 0.24) - blockH;
+    lines.forEach((ln, li) => {
+      const text = ln.map((j) => words[j]).join(" ");
+      const tw = ctx.measureText(text).width;
+      let x = (W - tw) / 2;
+      const y = y0 + lh * li + lh / 2;
+      if (style === "clean") {
+        ctx.fillStyle = "rgba(0,0,0,.62)";
+        const pad = H * 0.013;
+        ctx.fillRect(x - pad, y - lh / 2 - pad / 2, tw + pad * 2, lh + pad);
+      }
+      for (const j of ln) {
+        const w = words[j];
+        const ww = ctx.measureText(w + " ").width;
+        if (spec.outline) {
+          ctx.lineJoin = "round";
+          ctx.lineWidth = H * spec.outline * 2;
+          ctx.strokeStyle = "#000";
+          ctx.strokeText(w, x, y);
+        }
+        ctx.fillStyle = style === "pop" && j === cur.active ? HL[state.highlight] : "#fff";
+        ctx.fillText(w, x, y);
+        x += ww;
+      }
+    });
+    // highlight the matching row in the editor
+    $$("#cap-list li.live").forEach((li) => li.classList.remove("live"));
+    const idx = state.caps.chunks.indexOf(cur.chunk);
+    $(`#cap-list li[data-i="${idx}"]`)?.classList.add("live");
+  }
+
+  let lastDraw = 0;
+  (function loop(ts) {
+    if (ts - lastDraw > 33) { drawPreview(); lastDraw = ts; }
     requestAnimationFrame(loop);
-  })();
-  video.addEventListener("loadeddata", drawPreview);
-  video.addEventListener("seeked", drawPreview);
-  drawPreview();
+  })(0);
 
   // ------------------------------------------------------------- render
   $("#render-btn").addEventListener("click", async () => {
@@ -315,7 +547,10 @@
       crop_position: parseFloat($("#crop-pos").value), preset: $("#preset").value,
       name: state.source.name,
     };
-    if (state.source.type === "file") body.upload_id = state.source.uploadId; else body.url = state.source.url;
+    if (state.source.type === "file") body.source_id = state.source.sourceId; else body.url = state.source.url;
+    if (capsOn() && capsReady()) {
+      body.captions = { chunks: collectChunks(), style: radio("cap-style"), position: $("#cap-position").value, highlight: state.highlight };
+    }
 
     const out = $("#step-output");
     out.classList.remove("hidden");
@@ -326,64 +561,79 @@
     $("#cancel-btn").classList.remove("hidden");
     out.scrollIntoView({ behavior: "smooth", block: "start" });
 
-    const res = await fetch("/api/jobs", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(body) });
-    const data = await res.json().catch(() => ({}));
-    if (!res.ok) return showError(data.detail || "Couldn't start the render.");
-    state.job = { id: data.id, status: "running" };
+    try {
+      const job = await api("/api/jobs", body);
+      state.job = { id: job.id, status: "running" };
+      updateReady();
+      const done = await pollJob(job.id, (j) => {
+        setProgress(j.progress, j.message);
+        $("#job-warnings").innerHTML = j.warnings.map((w) => `<li>${esc(w)}</li>`).join("");
+      });
+      state.job.status = "done";
+      $("#cancel-btn").classList.add("hidden");
+      renderOutputs(done);
+    } catch (e) {
+      $("#job-progress").classList.add("error");
+      setProgress(1, e.message);
+      $("#cancel-btn").classList.add("hidden");
+      if (state.job) state.job.status = "error";
+    }
     updateReady();
-    poll();
   });
 
-  $("#cancel-btn").addEventListener("click", () => state.job && fetch(`/api/jobs/${state.job.id}/cancel`, { method: "POST" }));
+  $("#cancel-btn").addEventListener("click", () => state.job && api(`/api/jobs/${state.job.id}/cancel`, {}));
 
   function setProgress(frac, msg) {
     $("#job-progress .bar i").style.width = `${Math.round(frac * 100)}%`;
     $("#job-message").textContent = msg;
   }
-  function showError(msg) {
-    $("#job-progress").classList.add("error");
-    setProgress(1, msg);
-    $("#cancel-btn").classList.add("hidden");
-    if (state.job) state.job.status = "error";
-    updateReady();
-  }
 
-  async function poll() {
-    clearTimeout(state.pollTimer);
-    const res = await fetch(`/api/jobs/${state.job.id}`).catch(() => null);
-    if (!res?.ok) return showError("Lost contact with ClipShift. Is it still running?");
-    const job = await res.json();
-    setProgress(job.progress, job.message);
-    $("#job-warnings").innerHTML = job.warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join("");
-    if (job.status === "error") return showError(job.message);
-    if (job.status === "done") {
-      state.job.status = "done";
-      $("#cancel-btn").classList.add("hidden");
-      renderOutputs(job.outputs);
-      updateReady();
-      return;
-    }
-    state.pollTimer = setTimeout(poll, 800);
-  }
-
-  function renderOutputs(outputs) {
+  function renderOutputs(job) {
     const tpl = $("#output-tpl");
     $("#outputs").innerHTML = "";
-    for (const o of outputs) {
+    for (const o of job.outputs) {
       const node = tpl.content.cloneNode(true);
       $("video", node).src = o.url;
       $("h3", node).textContent = o.label;
-      $(".meta", node).textContent = `${o.width}×${o.height} · ${o.fps} fps · ${short(o.duration)} · ${bytes(o.bytes)}`;
-      $(".warnings", node).innerHTML = o.warnings.map((w) => `<li>${escapeHtml(w)}</li>`).join("");
-      const a = $("a", node);
-      a.href = o.url;
-      a.setAttribute("download", o.file);
-      a.textContent = `Download for ${o.label}`;
+      $(".meta", node).textContent = `${o.width}×${o.height} · ${o.fps} fps · ${short(o.duration)} · ${bytes(o.bytes)}${o.captions ? " · captions" : ""}`;
+      $(".warnings", node).innerHTML = o.warnings.map((w) => `<li>${esc(w)}</li>`).join("");
+      const dl = $(".dl", node), reveal = $(".reveal", node), srt = $(".srt", node);
+      if (state.desktop && o.saved_to) {
+        dl.classList.add("hidden");
+        reveal.classList.remove("hidden");
+        reveal.addEventListener("click", () => window.pywebview.api.reveal(job.id, o.file));
+        const saved = $(".saved", node);
+        saved.textContent = `Saved to ${o.saved_to}${o.srt_url ? " (+ .srt captions file)" : ""}`;
+        saved.classList.remove("hidden");
+      } else {
+        dl.href = o.url;
+        dl.setAttribute("download", o.file);
+        dl.textContent = `Download for ${o.label}`;
+        if (o.srt_url) { srt.href = o.srt_url; srt.classList.remove("hidden"); }
+      }
       $("#outputs").append(node);
     }
   }
 
-  function escapeHtml(s) { return s.replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]); }
+  // ------------------------------------------------------------- boot
+  $("#open-folder").addEventListener("click", () => window.pywebview?.api.open_export_folder());
+
+  function enableDesktop() {
+    if (state.desktop || !window.pywebview?.api?.pick_video) return;
+    state.desktop = true;
+    fileInput.disabled = true;   // clicks go to the native picker
+    $$(".desktop-only").forEach((el) => el.classList.remove("hidden"));
+  }
+  window.addEventListener("pywebviewready", enableDesktop);
+
+  api("/api/config").then((cfg) => {
+    state.config = cfg;
+    setupCaptionControls(cfg);
+    if (!cfg.captions.can_burn) {
+      $("#cap-body").insertAdjacentHTML("afterbegin", `<div class="notice">This ffmpeg can't draw captions onto video, so they'll be saved as an .srt file you can upload with the clip.</div>`);
+    }
+    if (cfg.desktop) enableDesktop();
+  }).catch(() => {});
 
   updateReady();
 })();

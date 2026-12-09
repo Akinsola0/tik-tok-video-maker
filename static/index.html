@@ -3,33 +3,34 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>ClipShift · YouTube to TikTok & Reels in 4K</title>
-  <meta name="theme-color" content="#0D0B1A">
+  <title>GucciClips · YouTube to TikTok & Reels in 4K</title>
+  <meta name="theme-color" content="#14060E">
   <link rel="icon" href="favicon.svg" type="image/svg+xml">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
   <header class="topbar">
     <a class="brand" href="/">
-      <img src="logo.svg" alt="" width="36" height="36">
-      <span class="wordmark">Clip<span>Shift</span></span>
+      <img src="logo.svg" alt="" width="38" height="38">
+      <span class="wordmark">Gucci<span>Clips</span></span>
     </a>
-    <span class="tagline">Long-form in. Vertical-ready out.</span>
+    <span class="tagline">Your best moments, made vertical.</span>
+    <button class="btn ghost small desktop-only hidden" id="open-folder">Open clips folder</button>
   </header>
 
   <main class="layout">
     <section class="hero">
-      <h1>Turn your YouTube videos into <em>4K vertical clips</em> for TikTok &amp; Instagram Reels.</h1>
-      <p>Upload a file or paste a link, mark the moment, pick your framing. ClipShift renders a 9:16 MP4 that meets both platforms' upload specs.</p>
+      <h1>Turn YouTube videos into <em>4K vertical clips</em> with captions, for TikTok &amp; Reels.</h1>
+      <p>Add a video, mark the moment, and get a 9:16 MP4 with auto-captions that's ready for both platforms.</p>
     </section>
 
     <div class="grid">
-      <!-- LEFT: source + trimming -->
+      <!-- LEFT -->
       <div class="col">
         <section class="card" id="step-source">
           <h2><span class="step">1</span> Source video</h2>
           <div class="tabs" role="tablist">
-            <button class="tab active" data-tab="file" role="tab">Upload from computer</button>
+            <button class="tab active" data-tab="file" role="tab">From my computer</button>
             <button class="tab" data-tab="url" role="tab">YouTube link</button>
           </div>
 
@@ -48,7 +49,7 @@
               <input type="url" id="url-input" placeholder="https://www.youtube.com/watch?v=…" autocomplete="off">
               <button class="btn secondary" type="submit">Load</button>
             </form>
-            <p class="hint">Only use videos you own or have permission to repurpose. ClipShift downloads the best available quality, up to 4K.</p>
+            <p class="hint">Only use videos you own or have permission to repurpose. GucciClips downloads the best available quality, up to 4K.</p>
           </div>
 
           <div class="player hidden" id="player-wrap">
@@ -83,12 +84,62 @@
           <div class="fit-badges" id="fit-badges"></div>
           <p class="hint">Times accept seconds (<code>95</code>), <code>MM:SS</code> or <code>HH:MM:SS.mmm</code>.</p>
         </section>
+
+        <section class="card" id="step-captions">
+          <div class="card-head">
+            <h2><span class="step">3</span> Auto-captions</h2>
+            <label class="switch"><input type="checkbox" id="cap-on" checked><span></span><b>On</b></label>
+          </div>
+          <div id="cap-body">
+            <div class="field">
+              <label>Style</label>
+              <div class="style-row">
+                <label class="choice style-card"><input type="radio" name="cap-style" value="pop" checked><span><i class="sample pop">LET'S <u>GO</u></i><b>Pop</b><small>2–3 words, spoken word lights up</small></span></label>
+                <label class="choice style-card"><input type="radio" name="cap-style" value="bold"><span><i class="sample bold">GO</i><b>Punch</b><small>One big word at a time</small></span></label>
+                <label class="choice style-card"><input type="radio" name="cap-style" value="clean"><span><i class="sample clean">Let's go</i><b>Clean</b><small>Full line on a soft box</small></span></label>
+              </div>
+            </div>
+            <div class="cap-options">
+              <div class="field" id="hl-field">
+                <label>Highlight</label>
+                <div class="swatches" id="swatches"></div>
+              </div>
+              <div class="field">
+                <label for="cap-position">Position</label>
+                <select id="cap-position">
+                  <option value="bottom">Lower third</option>
+                  <option value="middle">Center</option>
+                  <option value="top">Top</option>
+                </select>
+              </div>
+              <div class="field">
+                <label for="cap-language">Language</label>
+                <select id="cap-language"></select>
+              </div>
+              <div class="field">
+                <label for="cap-model">Accuracy</label>
+                <select id="cap-model"></select>
+              </div>
+            </div>
+            <button class="btn secondary wide" id="cap-generate" disabled>✨ Generate captions</button>
+            <div class="progress hidden" id="cap-progress">
+              <div class="bar"><i></i></div>
+              <div class="progress-row"><span id="cap-message">Starting…</span><button class="btn ghost small" id="cap-cancel">Cancel</button></div>
+            </div>
+            <div class="notice hidden" id="cap-stale">Clip times changed since captions were made. Generate them again.</div>
+            <div class="cap-editor hidden" id="cap-editor">
+              <div class="cap-editor-head"><span id="cap-count"></span><span class="hint">Click any line to fix a word. Clear a line to remove it.</span></div>
+              <ol id="cap-list"></ol>
+            </div>
+            <p class="hint">Speech-to-text runs privately on your computer (free, no account). The first run downloads the speech model once.</p>
+          </div>
+        </section>
       </div>
 
-      <!-- RIGHT: format + output -->
-      <div class="col">
+      <!-- RIGHT -->
+      <div class="col sticky-col">
         <section class="card" id="step-format">
-          <h2><span class="step">3</span> Format</h2>
+          <h2><span class="step">4</span> Format</h2>
 
           <div class="field">
             <label>Platforms</label>
@@ -119,8 +170,8 @@
                 <input type="range" id="crop-pos" min="0" max="1" step="0.01" value="0.5">
               </div>
             </div>
-            <div class="phone" aria-label="9:16 framing preview">
-              <canvas id="frame-preview" width="216" height="384"></canvas>
+            <div class="phone" aria-label="9:16 preview">
+              <canvas id="frame-preview" width="270" height="480"></canvas>
               <span class="phone-label">Live 9:16 preview</span>
             </div>
           </div>
@@ -139,7 +190,7 @@
         </section>
 
         <section class="card hidden" id="step-output">
-          <h2><span class="step">4</span> Your clips</h2>
+          <h2><span class="step">5</span> Your clips</h2>
           <div class="progress" id="job-progress">
             <div class="bar"><i></i></div>
             <div class="progress-row"><span id="job-message">Starting…</span><button class="btn ghost small" id="cancel-btn">Cancel</button></div>
@@ -151,7 +202,7 @@
     </div>
 
     <section class="specs">
-      <h2>Platform specs ClipShift renders to</h2>
+      <h2>Platform specs GucciClips renders to</h2>
       <div class="spec-grid">
         <div><h3>TikTok</h3><ul>
           <li>9:16 vertical, 1080×1920 recommended (4K accepted)</li>
@@ -163,16 +214,16 @@
           <li>Minimum 30 fps and 720 px</li>
           <li>Up to 3 min to be recommended to non-followers</li>
           <li>MP4 · H.264 + AAC · max 4 GB</li></ul></div>
-        <div><h3>ClipShift output</h3><ul>
+        <div><h3>GucciClips output</h3><ul>
           <li>H.264 High, CRF 17 (4K) / 18 (HD), yuv420p, BT.709</li>
           <li>AAC 192 kbps · 48 kHz stereo</li>
-          <li>Source frame rate kept, clamped to 30–60 fps</li>
-          <li>2-second keyframes, fast-start MP4</li></ul></div>
+          <li>Captions burned in, kept clear of the apps' buttons, plus an .srt file</li>
+          <li>Source frame rate kept (30–60 fps), fast-start MP4</li></ul></div>
       </div>
     </section>
   </main>
 
-  <footer class="footer">ClipShift · made for creators · runs on your own machine</footer>
+  <footer class="footer">GucciClips · made for creators · runs privately on your computer</footer>
 
   <template id="output-tpl">
     <article class="output">
@@ -180,8 +231,13 @@
       <div class="output-body">
         <h3></h3>
         <p class="meta"></p>
+        <p class="saved hidden"></p>
         <ul class="warnings"></ul>
-        <a class="btn primary" download>Download MP4</a>
+        <div class="output-actions">
+          <a class="btn primary dl" download>Download MP4</a>
+          <button class="btn primary reveal hidden">Show in folder</button>
+          <a class="btn ghost small srt hidden" download>Captions .srt</a>
+        </div>
       </div>
     </article>
   </template>

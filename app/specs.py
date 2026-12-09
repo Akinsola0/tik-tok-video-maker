@@ -1,4 +1,4 @@
-"""Platform delivery specs for ClipShift.
+"""Platform delivery specs for GucciClips.
 
 Researched December 2026. Both platforms publish conflicting numbers across
 help pages and third-party guides, so we use the conservative values and

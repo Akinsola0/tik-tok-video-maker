@@ -1,0 +1,81 @@
+name: Build desktop app
+
+# Run manually (Actions tab → "Build desktop app" → Run workflow), or push a
+# tag like v1.0.0 to also publish a GitHub Release with the installers.
+on:
+  workflow_dispatch:
+  push:
+    tags: ["v*"]
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            artifact: GucciClips-Windows-Setup.exe
+          - os: macos-latest          # Apple Silicon (M1–M4)
+            artifact: GucciClips-macOS-AppleSilicon.dmg
+          - os: macos-15-intel        # Intel Macs
+            artifact: GucciClips-macOS-Intel.dmg
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install Python dependencies
+        run: pip install -r requirements-dev.txt pyinstaller static-ffmpeg
+
+      - name: Download ffmpeg, ffprobe and deno (and verify captions support)
+        run: python packaging/fetch_binaries.py
+
+      - name: Run tests against the bundled ffmpeg
+        shell: bash
+        run: |
+          export PATH="$PWD/packaging/bin:$PATH"
+          python -m pytest -q -k "not auto_captions_end_to_end"
+
+      - name: Build app with PyInstaller
+        run: pyinstaller packaging/gucciclips.spec --noconfirm
+
+      - name: Make Windows installer
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          choco install innosetup -y --no-progress
+          $version = if ("${{ github.ref_type }}" -eq "tag") { "${{ github.ref_name }}".TrimStart("v") } else { "1.0.0" }
+          & "C:\Program Files (x86)\Inno Setup 6\ISCC.exe" "/DAppVersion=$version" packaging\windows-installer.iss
+          Move-Item dist\GucciClips-Setup.exe dist\${{ matrix.artifact }}
+
+      - name: Make macOS disk image
+        if: runner.os == 'macOS'
+        run: |
+          mkdir dmg && cp -R dist/GucciClips.app dmg/ && ln -s /Applications dmg/Applications
+          hdiutil create -volname GucciClips -srcfolder dmg -ov -format UDZO dist/${{ matrix.artifact }}
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.artifact }}
+          path: dist/${{ matrix.artifact }}
+          if-no-files-found: error
+
+  release:
+    needs: build
+    if: github.ref_type == 'tag'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*
+          generate_release_notes: true

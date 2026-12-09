@@ -1,4 +1,4 @@
-"""Download, probe, trim and reframe videos for vertical platforms."""
+"""Sources, probing, captioning and rendering jobs for GucciClips."""
 
 from __future__ import annotations
 
@@ -6,6 +6,7 @@ import json
 import re
 import shutil
 import subprocess
+import tempfile
 import threading
 import time
 import uuid
@@ -13,18 +14,19 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
+from . import captions as cap
+from . import paths
+from .paths import DOWNLOADS, OUTPUTS, UPLOADS
 from .specs import FRAMINGS, PLATFORMS, QUALITIES, Quality
-
-ROOT = Path(__file__).resolve().parent.parent
-WORKSPACE = ROOT / "workspace"
-DOWNLOADS = WORKSPACE / "downloads"
-UPLOADS = WORKSPACE / "uploads"
-OUTPUTS = WORKSPACE / "outputs"
 
 YOUTUBE_HOSTS = {
     "youtube.com", "www.youtube.com", "m.youtube.com", "music.youtube.com",
     "youtu.be", "www.youtu.be",
 }
+VIDEO_EXTS = {".mp4", ".mov", ".mkv", ".webm", ".m4v", ".avi"}
+
+# Desktop mode saves finished clips straight into ~/Videos/GucciClips.
+SETTINGS = {"export_to_videos": False}
 
 
 class UserError(Exception):
@@ -78,46 +80,50 @@ def youtube_video_id(url: str) -> str:
     return vid
 
 
+_download_locks: dict[str, threading.Lock] = {}
+
+
 def download_youtube(url: str, on_progress=None) -> Path:
     """Download best quality up to 2160p. Cached per video ID so cutting
-    several clips from one video only downloads it once."""
+    several clips (or captioning then rendering) only downloads once."""
     import yt_dlp  # imported lazily so the app starts even if missing
 
     vid = youtube_video_id(url)
     DOWNLOADS.mkdir(parents=True, exist_ok=True)
-    cached = sorted(DOWNLOADS.glob(f"{vid}.*"))
-    cached = [p for p in cached if p.suffix in (".mp4", ".mkv", ".webm")]
-    if cached:
-        return cached[0]
+    lock = _download_locks.setdefault(vid, threading.Lock())
+    with lock:
+        cached = [p for p in DOWNLOADS.glob(f"{vid}.*") if p.suffix in VIDEO_EXTS]
+        if cached:
+            return cached[0]
 
-    def hook(d):
-        if on_progress and d.get("status") == "downloading":
-            total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
-            if total:
-                on_progress(d.get("downloaded_bytes", 0) / total)
+        def hook(d):
+            if on_progress and d.get("status") == "downloading":
+                total = d.get("total_bytes") or d.get("total_bytes_estimate") or 0
+                if total:
+                    on_progress(d.get("downloaded_bytes", 0) / total)
 
-    opts = {
-        # Best video up to 4K + best audio; fall back to best muxed file.
-        "format": "bv*[height<=2160]+ba/b[height<=2160]/bv*+ba/b",
-        "merge_output_format": "mkv",
-        "outtmpl": str(DOWNLOADS / f"{vid}.%(ext)s"),
-        "noplaylist": True,
-        "quiet": True,
-        "no_warnings": True,
-        "progress_hooks": [hook],
-        # YouTube needs a JS runtime for full format lists; use whichever exists.
-        "js_runtimes": {rt: {} for rt in ("deno", "node", "bun") if shutil.which(rt)} or {"deno": {}},
-    }
-    try:
-        with yt_dlp.YoutubeDL(opts) as ydl:
-            ydl.download([f"https://www.youtube.com/watch?v={vid}"])
-    except Exception as exc:  # yt-dlp raises many types
-        raise UserError(f"YouTube download failed: {exc}") from exc
+        opts = {
+            # Best video up to 4K + best audio; fall back to best muxed file.
+            "format": "bv*[height<=2160]+ba/b[height<=2160]/bv*+ba/b",
+            "merge_output_format": "mkv",
+            "outtmpl": str(DOWNLOADS / f"{vid}.%(ext)s"),
+            "noplaylist": True,
+            "quiet": True,
+            "no_warnings": True,
+            "progress_hooks": [hook],
+            # YouTube needs a JS runtime for full format lists; use whichever exists.
+            "js_runtimes": {rt: {} for rt in ("deno", "node", "bun") if shutil.which(rt)} or {"deno": {}},
+        }
+        try:
+            with yt_dlp.YoutubeDL(opts) as ydl:
+                ydl.download([f"https://www.youtube.com/watch?v={vid}"])
+        except Exception as exc:  # yt-dlp raises many types
+            raise UserError(f"YouTube download failed: {exc}") from exc
 
-    files = [p for p in DOWNLOADS.glob(f"{vid}.*") if p.suffix in (".mp4", ".mkv", ".webm")]
-    if not files:
-        raise UserError("YouTube download finished but no video file was produced.")
-    return files[0]
+        files = [p for p in DOWNLOADS.glob(f"{vid}.*") if p.suffix in VIDEO_EXTS]
+        if not files:
+            raise UserError("YouTube download finished but no video file was produced.")
+        return files[0]
 
 
 # ------------------------------------------------------------------- probing
@@ -137,6 +143,11 @@ class MediaInfo:
             return self.height, self.width
         return self.width, self.height
 
+    def public(self) -> dict:
+        w, h = self.display_size
+        return {"width": w, "height": h, "fps": round(self.fps, 3),
+                "duration": round(self.duration, 3), "has_audio": self.has_audio}
+
 
 def probe(path: Path) -> MediaInfo:
     cmd = [
@@ -147,6 +158,8 @@ def probe(path: Path) -> MediaInfo:
         out = subprocess.run(cmd, capture_output=True, text=True, check=True).stdout
     except subprocess.CalledProcessError as exc:
         raise UserError("That file doesn't look like a video ffmpeg can read.") from exc
+    except FileNotFoundError as exc:
+        raise UserError("ffprobe (part of ffmpeg) isn't installed.") from exc
     data = json.loads(out)
     video = next((s for s in data.get("streams", []) if s.get("codec_type") == "video"), None)
     if not video:
@@ -171,13 +184,81 @@ def probe(path: Path) -> MediaInfo:
     return MediaInfo(int(video["width"]), int(video["height"]), fps, duration, has_audio, rotation)
 
 
+# ------------------------------------------------------------------- sources
+
+@dataclass
+class Source:
+    id: str
+    path: Path
+    name: str
+    info: MediaInfo
+    owned: bool  # True = our copy (upload), delete on cleanup; False = user's own file
+
+
+SOURCES: dict[str, Source] = {}
+
+
+def register_source(path: Path, name: str, owned: bool) -> Source:
+    path = Path(path)
+    if path.suffix.lower() not in VIDEO_EXTS:
+        raise UserError(f"Unsupported file type '{path.suffix}'. Use MP4, MOV, MKV, WEBM, M4V or AVI.")
+    if not path.is_file():
+        raise UserError("File not found.")
+    info = probe(path)
+    src = Source(uuid.uuid4().hex[:12], path, name, info, owned)
+    SOURCES[src.id] = src
+    return src
+
+
+def get_source(source_id: str) -> Source:
+    src = SOURCES.get(source_id)
+    if not src:
+        # Uploads survive a restart on disk; re-register them on demand.
+        if re.fullmatch(r"[0-9a-f]{12}", source_id or ""):
+            matches = [p for p in UPLOADS.glob(f"{source_id}.*") if p.suffix in VIDEO_EXTS]
+            if matches:
+                src = Source(source_id, matches[0], "clip", probe(matches[0]), True)
+                SOURCES[source_id] = src
+                return src
+        raise UserError("That video is no longer loaded. Please add it again.")
+    return src
+
+
+def _resolve(job: "Job", source_id: str | None, url: str | None, progress_share: float) -> tuple[Path, MediaInfo]:
+    if source_id:
+        src = get_source(source_id)
+        return src.path, src.info
+    job.status, job.message = "downloading", "Downloading from YouTube (best quality up to 4K)…"
+
+    def dl_progress(frac):
+        job.progress = progress_share * frac
+        job.message = f"Downloading from YouTube… {frac * 100:.0f}%"
+    path = download_youtube(url, dl_progress)
+    return path, probe(path)
+
+
+def _check_range(job: "Job", info: MediaInfo, start: float, end: float | None) -> tuple[float, float]:
+    end = end if end is not None else info.duration
+    if start >= info.duration:
+        raise UserError(f"Start time {format_timecode(start)} is past the end of the video "
+                        f"({format_timecode(info.duration)}).")
+    if end > info.duration + 0.05:
+        job.warnings.append(f"End time was past the end of the video; using {format_timecode(info.duration)}.")
+        end = info.duration
+    if end - start < 1:
+        raise UserError("Clip must be at least 1 second long.")
+    return start, end
+
+
 # ----------------------------------------------------------------- rendering
 
-def build_filter(quality: Quality, framing: str, crop_position: float, fps: float) -> str:
+def build_filter(quality: Quality, framing: str, crop_position: float, fps: float,
+                 subtitles: str | None = None) -> str:
     """Return an ffmpeg -filter_complex graph producing [v] at the target size."""
     W, H = quality.width, quality.height
     pos = min(max(crop_position, 0.0), 1.0)
-    tail = f"setsar=1,fps={fps:g},format=yuv420p[v]"
+    burn = f"{subtitles}," if subtitles else ""
+    tail = f"{burn}setsar=1,fps={fps:g},format=yuv420p[v]"
 
     if framing == "crop":
         return (
@@ -204,7 +285,6 @@ def pick_fps(source_fps: float) -> float:
     """Keep the source frame rate, clamped to what both platforms accept."""
     if source_fps <= 0:
         return 30.0
-    # Snap common NTSC rates to their exact values.
     for target in (23.976, 24, 25, 29.97, 30, 50, 59.94, 60):
         if abs(source_fps - target) < 0.05:
             source_fps = target
@@ -218,37 +298,50 @@ def pick_fps(source_fps: float) -> float:
 
 def render(source: Path, dest: Path, start: float, duration: float, quality: Quality,
            framing: str, crop_position: float, info: MediaInfo, preset: str = "medium",
-           on_progress=None, cancel_event: threading.Event | None = None) -> None:
+           on_progress=None, cancel_event: threading.Event | None = None,
+           ass_text: str | None = None) -> None:
     fps = pick_fps(info.fps)
     gop = int(round(fps * 2))
-    cmd = [
-        "ffmpeg", "-hide_banner", "-nostdin", "-y",
-        "-ss", f"{start:.3f}", "-i", str(source), "-t", f"{duration:.3f}",
-        "-filter_complex", build_filter(quality, framing, crop_position, fps),
-        "-map", "[v]", "-map", "0:a:0?",
-        "-c:v", "libx264", "-preset", preset, "-profile:v", "high",
-        "-crf", str(quality.crf), "-maxrate", quality.maxrate, "-bufsize", quality.bufsize,
-        "-g", str(gop), "-keyint_min", str(gop), "-sc_threshold", "0",
-        "-pix_fmt", "yuv420p",
-        "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
-        "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
-        "-movflags", "+faststart",
-        "-progress", "pipe:1", "-nostats", "-loglevel", "error",
-        str(dest),
-    ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    stderr_lines: list[str] = []
-    t = threading.Thread(target=lambda: stderr_lines.extend(proc.stderr), daemon=True)
-    t.start()
-    for line in proc.stdout:
-        if cancel_event and cancel_event.is_set():
-            proc.kill()
-            break
-        key, _, val = line.strip().partition("=")
-        if key == "out_time_us" and on_progress and val.isdigit():
-            on_progress(min(int(val) / 1e6 / duration, 1.0))
-    proc.wait()
-    t.join(timeout=2)
+    with tempfile.TemporaryDirectory(prefix="gucciclips-") as tmp:
+        subtitles = None
+        if ass_text:
+            # Run ffmpeg inside tmp and use relative names: avoids filter-graph
+            # escaping problems with Windows drive letters and spaces in paths.
+            (Path(tmp) / "captions.ass").write_text(ass_text, encoding="utf-8")
+            shutil.copytree(paths.FONTS, Path(tmp) / "fonts")
+            subtitles = "ass=captions.ass:fontsdir=fonts"
+        cmd = [
+            "ffmpeg", "-hide_banner", "-nostdin", "-y",
+            "-ss", f"{start:.3f}", "-i", str(source), "-t", f"{duration:.3f}",
+            "-filter_complex", build_filter(quality, framing, crop_position, fps, subtitles),
+            "-map", "[v]", "-map", "0:a:0?",
+            "-c:v", "libx264", "-preset", preset, "-profile:v", "high",
+            "-crf", str(quality.crf), "-maxrate", quality.maxrate, "-bufsize", quality.bufsize,
+            "-g", str(gop), "-keyint_min", str(gop), "-sc_threshold", "0",
+            "-pix_fmt", "yuv420p",
+            "-color_primaries", "bt709", "-color_trc", "bt709", "-colorspace", "bt709",
+            "-c:a", "aac", "-b:a", "192k", "-ar", "48000", "-ac", "2",
+            "-movflags", "+faststart",
+            "-progress", "pipe:1", "-nostats", "-loglevel", "error",
+            str(dest.resolve()),
+        ]
+        popen_kw = {}
+        if hasattr(subprocess, "CREATE_NO_WINDOW"):  # no console flash on Windows
+            popen_kw["creationflags"] = subprocess.CREATE_NO_WINDOW
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                cwd=tmp, **popen_kw)
+        stderr_lines: list[str] = []
+        t = threading.Thread(target=lambda: stderr_lines.extend(proc.stderr), daemon=True)
+        t.start()
+        for line in proc.stdout:
+            if cancel_event and cancel_event.is_set():
+                proc.kill()
+                break
+            key, _, val = line.strip().partition("=")
+            if key == "out_time_us" and on_progress and val.isdigit():
+                on_progress(min(int(val) / 1e6 / duration, 1.0))
+        proc.wait()
+        t.join(timeout=2)
     if cancel_event and cancel_event.is_set():
         dest.unlink(missing_ok=True)
         raise UserError("Cancelled.")
@@ -263,39 +356,115 @@ def render(source: Path, dest: Path, start: float, duration: float, quality: Qua
 @dataclass
 class Job:
     id: str
-    status: str = "queued"     # queued | downloading | rendering | done | error
-    progress: float = 0.0      # 0..1 overall
+    kind: str = "render"       # render | captions
+    status: str = "queued"     # queued | downloading | transcribing | rendering | done | error
+    progress: float = 0.0
     message: str = "Waiting to start…"
     outputs: list = field(default_factory=list)
     warnings: list = field(default_factory=list)
     source: dict = field(default_factory=dict)
+    result: dict | None = None
+    files: dict = field(default_factory=dict, repr=False)  # filename -> Path
     created: float = field(default_factory=time.time)
     cancel: threading.Event = field(default_factory=threading.Event, repr=False)
 
     def public(self) -> dict:
         return {
-            "id": self.id, "status": self.status, "progress": round(self.progress, 4),
-            "message": self.message, "outputs": self.outputs, "warnings": self.warnings,
-            "source": self.source,
+            "id": self.id, "kind": self.kind, "status": self.status,
+            "progress": round(self.progress, 4), "message": self.message,
+            "outputs": self.outputs, "warnings": self.warnings, "source": self.source,
+            "result": self.result,
         }
 
 
 JOBS: dict[str, Job] = {}
-_render_lock = threading.Semaphore(1)  # one encode at a time; 4K is CPU heavy
+_render_lock = threading.Semaphore(1)   # one encode at a time; 4K is CPU heavy
+_caption_lock = threading.Semaphore(1)  # one transcription at a time
 
 
 def slug(text: str) -> str:
     return re.sub(r"[^A-Za-z0-9]+", "-", text).strip("-")[:40] or "clip"
 
 
-def create_job(*, upload_path: Path | None, url: str | None, start, end,
-               platforms: list[str], quality_key: str, framing: str,
-               crop_position: float, preset: str, name: str) -> Job:
-    # Validate everything we can before starting work.
-    if not upload_path and not url:
-        raise UserError("Upload a video file or paste a YouTube link.")
-    if url:
+def _validate_source_args(source_id, url):
+    if not source_id and not url:
+        raise UserError("Add a video file or paste a YouTube link.")
+    if source_id:
+        get_source(source_id)
+    else:
         youtube_video_id(url)
+
+
+def _start(job: Job, target, *args) -> Job:
+    JOBS[job.id] = job
+    threading.Thread(target=target, args=(job, *args), daemon=True).start()
+    return job
+
+
+def _run_safely(job: Job, fn):
+    try:
+        fn()
+    except UserError as exc:
+        job.status, job.message = "error", str(exc)
+    except InterruptedError:
+        job.status, job.message = "error", "Cancelled."
+    except Exception as exc:  # pragma: no cover - unexpected
+        job.status, job.message = "error", f"Unexpected error: {exc}"
+
+
+# --- captions ---------------------------------------------------------------
+
+def create_caption_job(*, source_id=None, url=None, start=None, end=None,
+                       model="small", language="", style="pop") -> Job:
+    _validate_source_args(source_id, url)
+    start_s = parse_timecode(start) or 0.0
+    end_s = parse_timecode(end)
+    if end_s is not None and end_s <= start_s:
+        raise UserError("End time must be after start time.")
+    if model not in cap.MODEL_SIZES:
+        raise UserError("Unknown speech model.")
+    if language not in cap.LANGUAGES:
+        raise UserError("Unknown language.")
+    if style not in cap.STYLES:
+        raise UserError("Unknown caption style.")
+    job = Job(id=uuid.uuid4().hex[:12], kind="captions")
+    return _start(job, _run_caption_job, dict(source_id=source_id, url=url, start=start_s, end=end_s,
+                                              model=model, language=language, style=style))
+
+
+def _run_caption_job(job: Job, a: dict) -> None:
+    def work():
+        path, info = _resolve(job, a["source_id"], a["url"], 0.4)
+        job.source = info.public()
+        if not info.has_audio:
+            raise UserError("This video has no audio track, so there's nothing to caption.")
+        start, end = _check_range(job, info, a["start"], a["end"])
+        base = job.progress
+        job.status = "transcribing"
+
+        def status(frac, msg):
+            job.progress = base + (0.99 - base) * frac
+            job.message = msg
+        job.message = "Queued for transcription…"
+        with _caption_lock:
+            lang, words = cap.transcribe(path, start, end - start, a["model"], a["language"] or None,
+                                         status, job.cancel)
+        chunks = cap.group_words(words, cap.STYLES[a["style"]])
+        if not chunks:
+            job.warnings.append("No speech was detected in this part of the video.")
+        job.result = {"language": lang, "language_name": cap.LANGUAGES.get(lang, lang),
+                      "chunks": chunks, "clip_start": start, "clip_end": end, "style": a["style"]}
+        job.progress, job.status = 1.0, "done"
+        job.message = f"Found {len(chunks)} captions ({cap.LANGUAGES.get(lang, lang)})."
+    _run_safely(job, work)
+
+
+# --- render -----------------------------------------------------------------
+
+def create_job(*, source_id=None, url=None, start=None, end=None, platforms=(),
+               quality_key="4k", framing="blur", crop_position=0.5, preset="medium",
+               name="clip", captions: dict | None = None) -> Job:
+    _validate_source_args(source_id, url)
     start_s = parse_timecode(start) or 0.0
     end_s = parse_timecode(end)
     if end_s is not None and end_s <= start_s:
@@ -309,46 +478,40 @@ def create_job(*, upload_path: Path | None, url: str | None, start, end,
         raise UserError("Unknown framing setting.")
     if preset not in ("veryfast", "medium", "slow"):
         raise UserError("Unknown encoder speed setting.")
-
+    if captions:
+        if captions.get("style") not in cap.STYLES:
+            raise UserError("Unknown caption style.")
+        if captions.get("position", "bottom") not in cap.POSITIONS:
+            raise UserError("Unknown caption position.")
+        if captions.get("highlight", "pink") not in cap.HIGHLIGHTS:
+            raise UserError("Unknown highlight colour.")
+        if not isinstance(captions.get("chunks"), list):
+            raise UserError("Captions are missing. Generate them first.")
     job = Job(id=uuid.uuid4().hex[:12])
-    JOBS[job.id] = job
-    args = dict(upload_path=upload_path, url=url, start=start_s, end=end_s,
-                platforms=platforms, quality=QUALITIES[quality_key], framing=framing,
-                crop_position=crop_position, preset=preset, name=name)
-    threading.Thread(target=_run_job, args=(job, args), daemon=True).start()
-    return job
+    return _start(job, _run_job, dict(source_id=source_id, url=url, start=start_s, end=end_s,
+                                      platforms=platforms, quality=QUALITIES[quality_key],
+                                      framing=framing, crop_position=crop_position, preset=preset,
+                                      name=name, captions=captions))
+
+
+def _unique(path: Path) -> Path:
+    if not path.exists():
+        return path
+    for i in range(2, 1000):
+        cand = path.with_name(f"{path.stem} ({i}){path.suffix}")
+        if not cand.exists():
+            return cand
+    return path
 
 
 def _run_job(job: Job, a: dict) -> None:
-    try:
-        # 1. Source
-        if a["url"]:
-            job.status, job.message = "downloading", "Downloading from YouTube (best quality up to 4K)…"
-
-            def dl_progress(frac):
-                job.progress = 0.35 * frac
-            source = download_youtube(a["url"], dl_progress)
-        else:
-            source = a["upload_path"]
-        job.progress = 0.35 if a["url"] else 0.05
-
-        info = probe(source)
+    def work():
+        source, info = _resolve(job, a["source_id"], a["url"], 0.35)
+        job.progress = max(job.progress, 0.02)
         w, h = info.display_size
-        job.source = {"width": w, "height": h, "fps": round(info.fps, 3),
-                      "duration": round(info.duration, 3), "has_audio": info.has_audio}
-
-        # 2. Validate the time range against the real duration.
-        start = a["start"]
-        end = a["end"] if a["end"] is not None else info.duration
-        if start >= info.duration:
-            raise UserError(f"Start time {format_timecode(start)} is past the end of the video "
-                            f"({format_timecode(info.duration)}).")
-        if end > info.duration + 0.05:
-            job.warnings.append(f"End time was past the end of the video; using {format_timecode(info.duration)}.")
-            end = info.duration
+        job.source = info.public()
+        start, end = _check_range(job, info, a["start"], a["end"])
         duration = end - start
-        if duration < 1:
-            raise UserError("Clip must be at least 1 second long.")
 
         q: Quality = a["quality"]
         for key in a["platforms"]:
@@ -363,7 +526,6 @@ def _run_job(job: Job, a: dict) -> None:
                        if key == "tiktok" else "aren't recommended to non-followers.")
                 )
 
-        # Honest upscale warning: how much is the source enlarged to fill the frame?
         sx, sy = q.width / w, q.height / h
         factor = max(sx, sy) if a["framing"] == "crop" else min(sx, sy)
         if factor > 1.05:
@@ -374,14 +536,28 @@ def _run_job(job: Job, a: dict) -> None:
         if not info.has_audio:
             job.warnings.append("Source has no audio track; output will be silent.")
 
-        # 3. Render once, then name a copy per platform (specs are identical:
-        #    9:16 H.264/AAC MP4), so 4K jobs don't encode twice.
+        # Captions: chunks are relative to the requested clip start.
+        ass_text = srt_text = None
+        c = a["captions"]
+        if c:
+            chunks = cap.normalize_chunks(c["chunks"], duration)
+            if chunks:
+                srt_text = cap.build_srt(chunks)
+                if cap.ffmpeg_can_burn():
+                    ass_text = cap.build_ass(chunks, c["style"], q.width, q.height,
+                                             c.get("position", "bottom"), c.get("highlight", "pink"))
+                else:
+                    job.warnings.append("This ffmpeg can't draw captions (no libass). "
+                                        "Saved them as an .srt file to upload alongside the video instead.")
+
         job.status = "rendering"
         job.message = "Queued for encoder (one render at a time)…"
-        out_dir = OUTPUTS / job.id
+        out_dir = paths.export_dir() if SETTINGS["export_to_videos"] else OUTPUTS / job.id
         out_dir.mkdir(parents=True, exist_ok=True)
-        base = f"{slug(a['name'])}_{format_timecode(start).replace(':', '-')[:8]}_{q.key}"
-        master = out_dir / f"{base}_master.mp4"
+        tag = format_timecode(start).replace(":", "-")[:8]
+        base = f"{slug(a['name'])}_{tag}_{q.key}{'_captions' if ass_text else ''}"
+        master = OUTPUTS / job.id / f"{base}_master.mp4"
+        master.parent.mkdir(parents=True, exist_ok=True)
         base_progress = job.progress
 
         def r_progress(frac):
@@ -391,33 +567,38 @@ def _run_job(job: Job, a: dict) -> None:
         with _render_lock:
             job.message = "Rendering…"
             render(source, master, start, duration, q, a["framing"], a["crop_position"],
-                   info, a["preset"], r_progress, job.cancel)
+                   info, a["preset"], r_progress, job.cancel, ass_text)
 
         size = master.stat().st_size
         for i, key in enumerate(a["platforms"]):
             p = PLATFORMS[key]
-            dest = out_dir / f"{base}_{key}.mp4"
+            dest = _unique(out_dir / f"{base}_{key}.mp4")
             if i == len(a["platforms"]) - 1:
-                master.rename(dest)
+                shutil.move(str(master), dest)
             else:
                 shutil.copyfile(master, dest)
-            out_warn = [msg for limit, msg in p.size_warnings if size > limit]
-            job.outputs.append({
+            job.files[dest.name] = dest
+            entry = {
                 "platform": key, "label": p.label, "file": dest.name,
                 "url": f"/api/outputs/{job.id}/{dest.name}", "bytes": size,
                 "width": q.width, "height": q.height, "fps": pick_fps(info.fps),
-                "duration": round(duration, 3), "warnings": out_warn[-1:],
-            })
+                "duration": round(duration, 3), "captions": bool(ass_text),
+                "warnings": [msg for limit, msg in p.size_warnings if size > limit][-1:],
+                "saved_to": str(dest) if SETTINGS["export_to_videos"] else None,
+            }
+            if srt_text:
+                srt = dest.with_suffix(".srt")
+                srt.write_text(srt_text, encoding="utf-8")
+                job.files[srt.name] = srt
+                entry["srt_url"] = f"/api/outputs/{job.id}/{srt.name}"
+            job.outputs.append(entry)
 
-        job.progress, job.status, job.message = 1.0, "done", "Ready to download."
-    except UserError as exc:
-        job.status, job.message = "error", str(exc)
-    except Exception as exc:  # pragma: no cover - unexpected
-        job.status, job.message = "error", f"Unexpected error: {exc}"
+        job.progress, job.status, job.message = 1.0, "done", "Ready."
+    _run_safely(job, work)
 
 
 def cleanup_old(max_age_hours: float = 24) -> None:
-    """Remove old outputs/uploads/downloads so the disk doesn't fill up."""
+    """Remove old working files (never the user's exported clips)."""
     cutoff = time.time() - max_age_hours * 3600
     for folder in (OUTPUTS, UPLOADS, DOWNLOADS):
         if not folder.exists():
