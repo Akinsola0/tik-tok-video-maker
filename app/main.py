@@ -132,6 +132,23 @@ def create_captions(req: CaptionRequest):
     return job.public()
 
 
+class FramingRequest(BaseModel):
+    source_id: str | None = None
+    url: str | None = None
+    start: str | float | None = None
+    end: str | float | None = None
+
+
+@app.post("/api/framing")
+def analyze_framing(req: FramingRequest):
+    try:
+        job = proc.create_framing_job(source_id=req.source_id, url=None if req.source_id else req.url,
+                                      start=req.start, end=req.end)
+    except proc.UserError as exc:
+        raise _bad(exc)
+    return job.public()
+
+
 class RegroupRequest(BaseModel):
     chunks: list[dict]
     style: str
@@ -164,6 +181,7 @@ class JobRequest(BaseModel):
     framing: str = "blur"
     crop_position: float = 0.5
     preset: str = "medium"
+    zoom: float | None = None
     name: str | None = None
     captions: CaptionSettings | None = None
 
@@ -180,7 +198,7 @@ def create_job(req: JobRequest):
             source_id=req.source_id, url=None if req.source_id else req.url,
             start=req.start, end=req.end, platforms=req.platforms,
             quality_key=req.quality, framing=req.framing,
-            crop_position=req.crop_position, preset=req.preset, name=name or "clip",
+            crop_position=req.crop_position, preset=req.preset, name=name or "clip", zoom=req.zoom,
             captions=req.captions.model_dump() if req.captions else None,
         )
     except proc.UserError as exc:

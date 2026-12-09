@@ -18,6 +18,9 @@
     projectId: null,    // current saved project
     restoring: false,   // true while a project is being re-opened (no autosave)
     clips: [],          // history of exported clips in this project
+    zoomByMode: { smart: 1, blur: 0, bars: 0 },
+    track: null,        // smart-framing analysis {key, data}
+    trackBusy: false,
   };
   const video = $("#video");
   const canvas = $("#frame-preview");
@@ -169,6 +172,7 @@
     if (!state.restoring && !(end <= info.duration)) $("#end").value = fmt(Math.min(30, info.duration));
     updateReady();
     scheduleSave();
+    maybeAnalyze();
   }
 
   // ---------------------------------------------------------- YouTube URL
@@ -231,6 +235,7 @@
     }
     updateReady();
     scheduleSave();
+    maybeAnalyze();
   }
 
   function resetSource() {
@@ -241,6 +246,7 @@
     video.removeAttribute("src");
     video.load();
     $("#source-meta").classList.add("hidden");
+    state.track = null;
     clearCaptions();
   }
 
@@ -443,13 +449,84 @@
 
   // ------------------------------------------------------ format controls
   $$("input[name=platform], input[name=quality]").forEach((i) => i.addEventListener("change", updateReady));
-  $$("input[name=framing]").forEach((i) => i.addEventListener("change", () => {
-    $("#crop-pos-wrap").classList.toggle("hidden", radio("framing") !== "crop");
-  }));
+  const ZOOMABLE = new Set(["smart", "blur", "bars"]);
+  function updateFramingControls() {
+    const f = radio("framing");
+    $("#crop-pos-wrap").classList.toggle("hidden", !["crop", "blur", "bars"].includes(f));
+    $("#zoom-wrap").classList.toggle("hidden", !ZOOMABLE.has(f));
+    if (ZOOMABLE.has(f)) $("#zoom").value = state.zoomByMode[f];
+    updateZoomLabel();
+    if (!["smart", "split"].includes(f)) $("#track-status").textContent = "";
+    maybeAnalyze();
+  }
+  function updateZoomLabel() {
+    const z = parseFloat($("#zoom").value);
+    $("#zoom-label").textContent = z >= 0.99 ? "Fill screen" : z <= 0.01 ? "Whole frame" : `${Math.round(z * 100)}%`;
+  }
+  $$("input[name=framing]").forEach((i) => i.addEventListener("change", updateFramingControls));
+  $("#zoom").addEventListener("input", () => {
+    const f = radio("framing");
+    if (ZOOMABLE.has(f)) state.zoomByMode[f] = parseFloat($("#zoom").value);
+    updateZoomLabel();
+  });
   $("#crop-pos").addEventListener("input", () => {
     const v = parseFloat($("#crop-pos").value);
     $("#crop-pos-label").textContent = v < 0.4 ? "Left" : v > 0.6 ? "Right" : "Center";
   });
+
+  // ---- smart framing analysis (runs automatically for Smart follow / Split)
+  let analyzeTimer = null;
+  function maybeAnalyze() {
+    clearTimeout(analyzeTimer);
+    if (!["smart", "split"].includes(radio("framing")) || !state.source || state.uploading) return;
+    if (state.source.type === "file" && !state.source.sourceId) return;
+    const start = parseTime($("#start").value), end = parseTime($("#end").value);
+    if (!(end - start >= 1)) return;
+    const key = sourceKey();
+    if (state.track?.key === key || state.trackBusy) return;
+    analyzeTimer = setTimeout(() => runAnalysis(key), 900);
+  }
+  async function runAnalysis(key) {
+    if (key !== sourceKey()) return maybeAnalyze();  // times changed while waiting
+    state.trackBusy = true;
+    const st = $("#track-status");
+    st.className = "hint track-status busy";
+    st.textContent = state.source.type === "url" ? "Getting the video ready to find the main subject…" : "Finding the main subject…";
+    const body = { start: $("#start").value, end: $("#end").value };
+    if (state.source.type === "file") body.source_id = state.source.sourceId; else body.url = state.source.url;
+    try {
+      const job = await api("/api/framing", body);
+      const done = await pollJob(job.id, (j) => { st.textContent = j.message; });
+      state.track = { key, data: done.result };
+      st.className = "hint track-status";
+      st.textContent = `✓ ${done.message}`;
+    } catch (e) {
+      st.className = "hint track-status";
+      st.textContent = `Couldn't analyse the video (${e.message}). The clip will be centred.`;
+    }
+    state.trackBusy = false;
+    if (state.track?.key !== sourceKey()) maybeAnalyze();  // times changed meanwhile
+  }
+  ["#start", "#end"].forEach((sel) => $(sel).addEventListener("input", maybeAnalyze));
+
+  function trackCenterAt(t) {
+    const d = state.track?.key === sourceKey() ? state.track.data : null;
+    if (!d) return 0.5;
+    const cuts = d.cuts || [];
+    const segStart = Math.max(0, ...cuts.filter((c) => c <= t));
+    const later = cuts.filter((c) => c > t);
+    const segEnd = later.length ? later[0] : Infinity;
+    const pts = d.times.map((tt, i) => [tt, d.centers[i]]).filter(([tt]) => tt >= segStart && tt < segEnd);
+    if (!pts.length) return d.centers[0] ?? 0.5;
+    if (t <= pts[0][0]) return pts[0][1];
+    for (let i = 1; i < pts.length; i++) {
+      if (t <= pts[i][0]) {
+        const [t0, c0] = pts[i - 1], [t1, c1] = pts[i];
+        return c0 + (c1 - c0) * (t - t0) / (t1 - t0);
+      }
+    }
+    return pts.at(-1)[1];
+  }
 
   // Live 9:16 preview, drawn with the same geometry ffmpeg uses.
   function drawPreview() {
@@ -471,18 +548,42 @@
       }
     };
     const framing = radio("framing");
-    if (framing === "crop") {
-      const s = Math.max(W / sw, H / sh), w = sw * s, h = sh * s;
-      draw(-(w - W) * parseFloat($("#crop-pos").value), -(h - H) / 2, w, h);
+    const blurBg = (px, py, pw, ph) => {   // blurred fill of a panel
+      const bs = Math.max(pw / sw, ph / sh);
+      ctx.save();
+      ctx.beginPath(); ctx.rect(px, py, pw, ph); ctx.clip();
+      ctx.filter = "blur(10px) brightness(0.85) saturate(1.15)";
+      draw(px - (sw * bs - pw) / 2, py - (sh * bs - ph) / 2, sw * bs, sh * bs);
+      ctx.restore();
+    };
+    // Draw the source scaled to vw×vh, showing a cw×ch window at offset (ox, oy), at (rx, ry).
+    const windowed = (vw, vh, cw, ch, ox, oy, rx, ry) => {
+      ctx.save();
+      ctx.beginPath(); ctx.rect(rx, ry, cw, ch); ctx.clip();
+      draw(rx - ox, ry - oy, vw, vh);
+      ctx.restore();
+    };
+    const clipT = player.now() - (parseTime($("#start").value) || 0);
+    const followX = (vw, cw) => Math.min(Math.max(trackCenterAt(clipT) * vw - cw / 2, 0), vw - cw);
+
+    if (framing === "split") {
+      const Ht = Math.round(H / 2), Hb = H - Ht;
+      blurBg(0, 0, W, Ht);
+      let tw = W, th = sh * W / sw;
+      if (th > Ht) { th = Ht; tw = sw * Ht / sh; }
+      draw((W - tw) / 2, (Ht - th) / 2, tw, th);
+      const bs = Math.max(W / sw, Hb / sh) * 1.35, bw = sw * bs, bh = sh * bs;
+      windowed(bw, bh, W, Hb, followX(bw, W), Math.max(0, (bh - Hb) * 0.35), 0, Ht);
     } else {
-      const s = Math.min(W / sw, H / sh), w = sw * s, h = sh * s;
-      if (framing === "blur") {
-        const bs = Math.max(W / sw, H / sh);
-        ctx.save(); ctx.filter = "blur(10px) brightness(0.85) saturate(1.15)";
-        draw(-(sw * bs - W) / 2, -(sh * bs - H) / 2, sw * bs, sh * bs);
-        ctx.restore();
+      const zoom = framing === "crop" ? 1 : ZOOMABLE.has(framing) ? parseFloat($("#zoom").value) : 0;
+      const fit = Math.min(W / sw, H / sh), fill = Math.max(W / sw, H / sh);
+      const sc = fit * (fill / fit) ** zoom;
+      const vw = sw * sc, vh = sh * sc, cw = Math.min(vw, W), ch = Math.min(vh, H);
+      if (cw < W - 0.5 || ch < H - 0.5) {
+        if (framing === "bars") { ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H); } else blurBg(0, 0, W, H);
       }
-      draw((W - w) / 2, (H - h) / 2, w, h);
+      const ox = framing === "smart" ? followX(vw, cw) : (vw - cw) * parseFloat($("#crop-pos").value);
+      windowed(vw, vh, cw, ch, ox, (vh - ch) / 2, (W - cw) / 2, (H - ch) / 2);
     }
     drawCaption(W, H);
   }
@@ -559,6 +660,7 @@
       start: $("#start").value, end: $("#end").value,
       platforms: selectedPlatforms(), quality: radio("quality"), framing: radio("framing"),
       crop_position: parseFloat($("#crop-pos").value), preset: $("#preset").value,
+      zoom: ZOOMABLE.has(radio("framing")) ? parseFloat($("#zoom").value) : null,
       name: state.source.name,
     };
     if (state.source.type === "file") body.source_id = state.source.sourceId; else body.url = state.source.url;
@@ -671,7 +773,7 @@
       tab: $(".tab.active")?.dataset.tab, url: $("#url-input").value,
       start: $("#start").value, end: $("#end").value,
       platforms: selectedPlatforms(), quality: radio("quality"), framing: radio("framing"),
-      crop_position: $("#crop-pos").value, preset: $("#preset").value,
+      crop_position: $("#crop-pos").value, preset: $("#preset").value, zoom_by_mode: state.zoomByMode,
       cap_on: capsOn(), cap_style: radio("cap-style"), highlight: state.highlight,
       cap_position: $("#cap-position").value, cap_language: $("#cap-language").value, cap_model: $("#cap-model").value,
       caps: state.caps ? { chunks: state.caps.chunks, clipStart: state.caps.clipStart, clipEnd: state.caps.clipEnd,
@@ -727,6 +829,7 @@
       const setRadio = (name, v) => { const el = v && $(`input[name=${name}][value="${v}"]`); if (el) el.checked = true; };
       setRadio("quality", st.quality); setRadio("framing", st.framing); setRadio("cap-style", st.cap_style);
       if (st.crop_position) $("#crop-pos").value = st.crop_position;
+      if (st.zoom_by_mode) state.zoomByMode = { ...state.zoomByMode, ...st.zoom_by_mode };
       if (st.preset) $("#preset").value = st.preset;
       if (st.cap_position) $("#cap-position").value = st.cap_position;
       if (st.cap_language !== undefined) $("#cap-language").value = st.cap_language;
@@ -734,7 +837,6 @@
       if (st.highlight) { state.highlight = st.highlight; $$(".swatch").forEach((x) => x.classList.toggle("active", x.dataset.hl === st.highlight)); }
       if (st.cap_on === false) { $("#cap-on").checked = false; }
       $("#cap-on").dispatchEvent(new Event("change"));
-      $("#crop-pos-wrap").classList.toggle("hidden", radio("framing") !== "crop");
       $("#hl-field").classList.toggle("disabled", radio("cap-style") !== "pop");
 
       // source
@@ -763,6 +865,7 @@
       }
       state.clips = st.clips || [];
       renderClipHistory();
+      updateFramingControls();
       setSaveStatus(`Opened “${res.project.name}”`, "ok");
     } catch (e) {
       setSaveStatus("Couldn't open that project", "bad");
@@ -853,6 +956,7 @@
         $("#cap-body").insertAdjacentHTML("afterbegin", `<div class="notice">This ffmpeg can't draw captions onto video, so they'll be saved as an .srt file you can upload with the clip.</div>`);
       }
       if (cfg.desktop) enableDesktop();
+      updateFramingControls();
       const upd = await api("/api/update");
       if (upd.enabled) { $("#update-links").classList.remove("hidden"); refreshUpdate(); }
 

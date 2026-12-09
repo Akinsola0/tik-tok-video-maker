@@ -79,6 +79,8 @@ PLATFORMS = {
 }
 
 FRAMINGS = {
+    "smart": "Smart follow: crop follows the main subject",
+    "split": "Split screen: whole shot on top, close-up below",
     "blur": "Fit with blurred background",
     "crop": "Crop to fill (choose position)",
     "bars": "Fit with black bars",

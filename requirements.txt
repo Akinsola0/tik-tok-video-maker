@@ -5,3 +5,4 @@ yt-dlp[default]>=2026.12.6
 faster-whisper>=1.2
 numpy
 pywebview>=5.3
+opencv-python-headless>=4.10
