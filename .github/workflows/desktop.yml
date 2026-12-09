@@ -82,7 +82,7 @@ jobs:
           if (!(Test-Path $exe)) { throw "installer did not install $exe" }
           $env:GUCCICLIPS_NO_BROWSER = "1"
           $p = Start-Process $exe -PassThru
-          python packaging/smoke_test.py
+          python packaging/check_app.py
           $code = $LASTEXITCODE
           Stop-Process $p -Force
           if ($code -ne 0) { exit $code }
@@ -91,7 +91,7 @@ jobs:
         if: runner.os == 'macOS'
         run: |
           GUCCICLIPS_NO_BROWSER=1 dist/GucciClips.app/Contents/MacOS/GucciClips &
-          python packaging/smoke_test.py
+          python packaging/check_app.py
           kill %1
 
       - name: Make macOS disk image

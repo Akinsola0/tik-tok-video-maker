@@ -1,6 +1,6 @@
 """Check that an installed/built GucciClips app starts and is healthy.
 
-    python packaging/smoke_test.py
+    python packaging/check_app.py
 Waits for the app (started with GUCCICLIPS_NO_BROWSER=1) on port 8765.
 """
 import json
