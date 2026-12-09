@@ -82,27 +82,16 @@ jobs:
           if (!(Test-Path $exe)) { throw "installer did not install $exe" }
           $env:GUCCICLIPS_NO_BROWSER = "1"
           $p = Start-Process $exe -PassThru
-          $ok = $false
-          for ($i = 0; $i -lt 60; $i++) {
-            Start-Sleep 2
-            try { $cfg = Invoke-RestMethod http://127.0.0.1:8765/api/config; $ok = $true; break } catch {}
-          }
-          if (!$ok) { throw "installed app did not start" }
-          $upd = Invoke-RestMethod http://127.0.0.1:8765/api/update
-          "version $($cfg.version), can burn captions: $($cfg.captions.can_burn), updater enabled: $($upd.enabled)"
-          if (!$cfg.captions.can_burn) { throw "captions not available in installed app" }
-          if (!$upd.enabled) { throw "auto-update not enabled in installed app" }
+          python packaging/smoke_test.py
+          $code = $LASTEXITCODE
           Stop-Process $p -Force
+          if ($code -ne 0) { exit $code }
 
       - name: Smoke test - start the app (macOS)
         if: runner.os == 'macOS'
         run: |
           GUCCICLIPS_NO_BROWSER=1 dist/GucciClips.app/Contents/MacOS/GucciClips &
-          for i in $(seq 60); do sleep 2; curl -sf http://127.0.0.1:8765/api/config > cfg.json && break; done
-          cat cfg.json | head -c 300; echo
-          curl -sf http://127.0.0.1:8765/api/update
-          grep -q '"can_burn":true' cfg.json
-          curl -sf http://127.0.0.1:8765/api/update | grep -q '"enabled":true'
+          python packaging/smoke_test.py
           kill %1
 
       - name: Make macOS disk image
