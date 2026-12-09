@@ -323,7 +323,7 @@
       `<option value="${k}" ${k === "small" ? "selected" : ""}>${esc(m.label.split(" (")[0])}${m.downloaded ? " ✓" : ""}</option>`).join("");
     $("#cap-model").title = Object.values(c.models).map((m) => m.label).join("\n");
     $("#swatches").innerHTML = Object.entries(c.highlights).map(([k, hex]) =>
-      `<button class="swatch ${k === state.highlight ? "active" : ""}" data-hl="${k}" title="${k}" style="background:#${hex}"></button>`).join("");
+      `<button class="swatch ${k === state.highlight ? "active" : ""} ${k === "navy" ? "dark" : ""}" data-hl="${k}" title="${k}" style="background:#${hex}"></button>`).join("");
     $$(".swatch").forEach((b) => b.addEventListener("click", () => {
       state.highlight = b.dataset.hl;
       $$(".swatch").forEach((x) => x.classList.toggle("active", x === b));
@@ -475,7 +475,8 @@
     drawCaption(W, H);
   }
 
-  const HL = { pink: "#FF3E9A", yellow: "#FFD60A", green: "#39FF88", white: "#FFFFFF" };
+  const HL = { pink: "#FF3E9A", yellow: "#FFD60A", green: "#39FF88", white: "#FFFFFF", navy: "#091A39" };
+  const DARK_HL = new Set(["navy"]);  // these get a white outline so they stay readable
   function drawCaption(W, H) {
     if (!state.caps) return;
     const cur = captionAt(player.now() - state.caps.clipStart);
@@ -516,13 +517,14 @@
       for (const j of ln) {
         const w = words[j];
         const ww = ctx.measureText(w + " ").width;
+        const lit = style === "pop" && j === cur.active;
         if (spec.outline) {
           ctx.lineJoin = "round";
           ctx.lineWidth = H * spec.outline * 2;
-          ctx.strokeStyle = "#000";
+          ctx.strokeStyle = lit && DARK_HL.has(state.highlight) ? "#fff" : "#000";
           ctx.strokeText(w, x, y);
         }
-        ctx.fillStyle = style === "pop" && j === cur.active ? HL[state.highlight] : "#fff";
+        ctx.fillStyle = lit ? HL[state.highlight] : "#fff";
         ctx.fillText(w, x, y);
         x += ww;
       }

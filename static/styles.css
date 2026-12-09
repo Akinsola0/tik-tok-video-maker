@@ -125,6 +125,7 @@ input:focus, select:focus { outline: 2px solid var(--pink); outline-offset: 1px;
 .swatches { display: flex; gap: 8px; align-items: center; height: 44px; }
 .swatch { width: 26px; height: 26px; border-radius: 50%; border: 2px solid transparent; cursor: pointer; box-shadow: 0 0 0 1px var(--line); padding: 0; }
 .swatch.active { border-color: var(--text); }
+.swatch.dark { box-shadow: 0 0 0 1px #8FA3C8; }  /* navy needs a light ring on the dark UI */
 #hl-field.disabled { opacity: .35; pointer-events: none; }
 .btn.wide { width: 100%; }
 .progress.compact { margin-top: 12px; }

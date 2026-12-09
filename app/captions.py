@@ -56,6 +56,7 @@ STYLES = {
 
 HIGHLIGHTS = {  # name -> hex RGB
     "pink": "FF3E9A", "yellow": "FFD60A", "green": "39FF88", "white": "FFFFFF",
+    "navy": "091A39",
 }
 POSITIONS = {"bottom": "Lower third", "middle": "Center", "top": "Top"}
 
@@ -208,7 +209,14 @@ def _clean(word: str, style: CaptionStyle) -> str:
 def build_ass(chunks: list[dict], style_key: str, width: int, height: int,
               position: str = "bottom", highlight: str = "pink") -> str:
     st = STYLES[style_key]
-    hl = _ass_color(HIGHLIGHTS.get(highlight, HIGHLIGHTS["pink"]))
+    hl_hex = HIGHLIGHTS.get(highlight, HIGHLIGHTS["pink"])
+    hl = _ass_color(hl_hex)
+    # Dark highlight colours (navy) would vanish against the black outline,
+    # so the highlighted word gets a white outline instead.
+    r, g, b = (int(hl_hex[i:i + 2], 16) for i in (0, 2, 4))
+    dark = 0.2126 * r + 0.7152 * g + 0.0722 * b < 90
+    hl_on = rf"{{\c{hl}\3c&HFFFFFF&}}" if dark else rf"{{\c{hl}}}"
+    hl_off = r"{\c&HFFFFFF&\3c&H000000&}" if dark else r"{\c&HFFFFFF&}"
     size = round(height * st.size)
     outline = max(1, round(height * (st.outline if not st.box else st.outline)))
     shadow = round(height * st.shadow)
@@ -238,7 +246,7 @@ def build_ass(chunks: list[dict], style_key: str, width: int, height: int,
         if not st.highlight or len(words) < 2:
             text = " ".join(_clean(w["w"], st) for w in words) if words else _clean(c["text"], st)
             if st.highlight:  # single word: whole word in highlight colour
-                text = rf"{{\c{hl}}}" + text
+                text = hl_on + text
             lines.append(f"Dialogue: 0,{_ass_time(c['start'])},{_ass_time(c['end'])},Cap,,0,0,0,,"
                          f"{pop_in if not st.box else ''}{text}")
             continue
@@ -251,7 +259,7 @@ def build_ass(chunks: list[dict], style_key: str, width: int, height: int,
             parts = []
             for j, x in enumerate(words):
                 t = _clean(x["w"], st)
-                parts.append(rf"{{\c{hl}}}{t}{{\c&HFFFFFF&}}" if j == i else t)
+                parts.append(f"{hl_on}{t}{hl_off}" if j == i else t)
             lines.append(f"Dialogue: 0,{_ass_time(s)},{_ass_time(e)},Cap,,0,0,0,,"
                          f"{pop_in if i == 0 else ''}{' '.join(parts)}")
     return header + "\n".join(lines) + "\n"
