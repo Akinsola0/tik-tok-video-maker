@@ -92,13 +92,18 @@ jobs:
         run: |
           GUCCICLIPS_NO_BROWSER=1 dist/GucciClips.app/Contents/MacOS/GucciClips &
           python packaging/check_app.py
-          kill %1
+          kill %1; wait || true
 
       - name: Make macOS disk image
         if: runner.os == 'macOS'
         run: |
           mkdir dmg && cp -R dist/GucciClips.app dmg/ && ln -s /Applications dmg/Applications
-          hdiutil create -volname GucciClips -srcfolder dmg -ov -format UDZO dist/${{ matrix.artifact }}
+          # hdiutil sometimes fails with "Resource busy" on CI machines: retry.
+          for i in 1 2 3 4 5; do
+            hdiutil create -volname GucciClips -srcfolder dmg -ov -format UDZO dist/${{ matrix.artifact }} && break
+            echo "hdiutil failed (attempt $i), retrying"; sleep 10
+          done
+          test -f dist/${{ matrix.artifact }}
 
       - uses: actions/upload-artifact@v4
         with:
