@@ -1,11 +1,12 @@
 name: Build desktop app
 
-# Run manually (Actions tab → "Build desktop app" → Run workflow), or push a
-# tag like v1.0.0 to also publish a GitHub Release with the installers.
+# Run manually (Actions tab → "Build desktop app" → Run workflow), on pushes to
+# the development branch, or push a tag like v1.0.0 to publish a GitHub Release.
 on:
   workflow_dispatch:
   push:
     tags: ["v*"]
+    branches: ["claude/sleepy-gauss-cshyo4"]
 
 permissions:
   contents: write
